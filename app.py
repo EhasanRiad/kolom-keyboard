@@ -296,6 +296,15 @@ class KolomApp:
         self._dropdown = None
         self._suggestion_pill = None
         self._suggestion_rows = []
+        # v1.6.9 smooth popup: window built once and reused;
+        # state/size/pos tracked so unchanged content never
+        # redraws and geometry only changes when it must.
+        self._suggestion_shell = None
+        self._suggestion_footer = None
+        self._suggestion_state = None
+        self._suggestion_size = (0, 0)
+        self._suggestion_pos = None
+        self._suggestion_painted = []
         self._last_click = None
         self._update_win = None
         self._update_busy = False
@@ -1091,55 +1100,37 @@ class KolomApp:
         x, y = pill.winfo_x(), pill.winfo_y()
         return (x, y, x + pill.winfo_width(), y + pill.winfo_height())
 
-    def _show_suggestions(self, words, highlight=0):
-        """5-row numbered popup (সাদা খাতা theme, v1.6.8): row 1
-        raw English keystrokes ("rfv" for পার, even in Unicode
-        mode), row 2 the exact typed word (highlighted first),
-        rows 3-5 dictionary suggestions.  Arrow/hover live-
-        replaces the word in the text; click accepts; the window
-        never takes focus (no-activate)."""
+    # Fixed popup geometry (v1.6.9): width never changes while
+    # typing, height depends only on row count (5 word rows /
+    # 2 number rows), so fast typing cannot shake the window.
+    _SUGGESTION_WIDTH = 290
+    _SUGGESTION_ROW_H = 26
+
+    def _build_suggestion_pill(self):
+        """Build the suggestion popup ONCE (v1.6.9).
+
+        Before, every keystroke destroyed the Toplevel and built
+        a new one (shell measure + geometry + deiconify + lift),
+        which flickered/shook at fast typing speed.  Now the
+        window and its 5 rows are created a single time and only
+        label text / highlight / position update in place."""
         tk = self.tk
-        if not words:
-            if self._suggestion_pill is not None \
-                    and self._suggestion_pill.winfo_exists():
-                self._suggestion_pill.withdraw()
-            self._suggestion_rows = []
-            return
-        if self._suggestion_pill is not None \
-                and self._suggestion_pill.winfo_exists():
-            self._suggestion_pill.destroy()
         win = tk.Toplevel(self.root)
+        win.withdraw()
         win.overrideredirect(True)
         win.attributes("-topmost", True)
         canvas, card, wid = self._shell(win)
-        # ANSI dictionary rows are SutonnyMJ-encoded text; use that
-        # font if the PC has it.  Row 1 is raw Latin keystrokes and
-        # must stay in the normal font or SutonnyMJ would render it
-        # as Bangla glyphs instead of English.
-        ansi = self.controller.mode == "bijoy_ansi"
         rows = []
-
-        def paint(active):
-            for i, (row, num, label) in enumerate(rows):
-                bg = SOFT if i == active else CARD
-                row.configure(bg=bg)
-                num.configure(bg=bg,
-                              fg=GREEN if i == active else BAR_MUTED)
-                label.configure(
-                    bg=bg, fg=INK,
-                    font=("SutonnyMJ", 12,
-                          "bold" if i == active else "normal")
-                    if ansi and i > 0 else self._f(11, i == active))
-
-        for index, word in enumerate(words[:5]):
-            row = tk.Frame(card, bg=CARD, cursor="hand2", height=26)
+        for index in range(5):
+            row = tk.Frame(card, bg=CARD, cursor="hand2",
+                           height=self._SUGGESTION_ROW_H)
             row.pack(fill="x")
             row.pack_propagate(False)
             num = tk.Label(row, text=f"{index + 1}.",
                            font=("Consolas", 9, "bold"), fg=BAR_MUTED,
                            bg=CARD, width=3, anchor="e")
             num.pack(side="left", padx=(6, 2))
-            label = tk.Label(row, text=word, font=self._f(11), fg=INK,
+            label = tk.Label(row, text="", font=self._f(11), fg=INK,
                              bg=CARD, anchor="w", padx=4)
             label.pack(side="left", fill="x", expand=True)
             rows.append((row, num, label))
@@ -1147,18 +1138,113 @@ class KolomApp:
                 widget.bind("<Button-1>", (lambda i: lambda e:
                             self._accept_suggestion(i))(index))
                 widget.bind("<Enter>", (lambda i: lambda e:
-                            self._preview_suggestion(i, paint))(index))
+                            self._preview_suggestion(i))(index))
+        divider = tk.Frame(card, bg=BORDER, height=1)
+        divider.pack(fill="x", pady=(3, 0))
+        footer = tk.Label(
+            card,
+            text="↑↓ লেখা বদলাবে · Enter সেন্ড · Tab/1–5 বসান · Esc ফেরত",
+            font=self._f(8), fg=MUTED, bg=CARD, anchor="w",
+            padx=10, pady=3)
+        footer.pack(fill="x")
+        self._suggestion_pill = win
         self._suggestion_rows = rows
-        paint(max(0, min(highlight, len(rows) - 1)))
-        tk.Frame(card, bg=BORDER, height=1).pack(fill="x", pady=(3, 0))
-        tk.Label(card, text="↑↓ লেখা বদলাবে · Enter সেন্ড · Tab/1–5 বসান · Esc ফেরত",
-                 font=self._f(8), fg=MUTED, bg=CARD, anchor="w",
-                 padx=10, pady=3).pack(fill="x")
-        width, height = self._finish_shell(canvas, card, wid, 10, 4, 4)
-        width = max(width, 190)     # min width fits longest word
-        canvas.configure(width=width)
-        win.geometry(f"{width}x{height}")
-        screen_w, screen_h = win.winfo_screenwidth(), win.winfo_screenheight()
+        self._suggestion_shell = (canvas, card, wid)
+        self._suggestion_footer = divider   # rows pack before this
+        self._suggestion_painted = [None] * 5
+        self._make_no_activate(win)
+        return win
+
+    def _paint_suggestions(self, active, count, ansi):
+        """Highlight update in place; rows whose paint state did
+        not change are not reconfigured at all."""
+        for i, (row, num, label) in enumerate(self._suggestion_rows):
+            if i >= count:
+                continue
+            state = (i == active, ansi)
+            if self._suggestion_painted[i] == state:
+                continue
+            self._suggestion_painted[i] = state
+            bg = SOFT if i == active else CARD
+            row.configure(bg=bg)
+            num.configure(bg=bg,
+                          fg=GREEN if i == active else BAR_MUTED)
+            # ANSI dictionary rows are SutonnyMJ-encoded; row 1 is
+            # raw Latin keystrokes and must stay in the normal font
+            # or SutonnyMJ would render it as Bangla glyphs.  The
+            # 2-row number popup shows Bangla digits in row 2, so
+            # it also uses the normal font (count == 2).
+            label.configure(
+                bg=bg, fg=INK,
+                font=("SutonnyMJ", 12,
+                      "bold" if i == active else "normal")
+                if ansi and i > 0 and count > 2
+                else self._f(11, i == active))
+
+    def _show_suggestions(self, words, highlight=0):
+        """5-row numbered popup (সাদা খাতা theme): row 1 raw
+        English keystrokes ("rfv" for পার, even in Unicode mode),
+        row 2 the exact typed word (highlighted first), rows 3-5
+        dictionary suggestions; pure digits show 2 rows ("123" /
+        "১২৩", v1.6.9).  Arrow/hover live-replaces the word in
+        the text; click accepts; the window never takes focus
+        (no-activate) and is reused, never recreated (v1.6.9)."""
+        words = list(words[:5])
+        pill = self._suggestion_pill
+        if not words:
+            if pill is not None and pill.winfo_exists() \
+                    and pill.winfo_viewable():
+                pill.withdraw()
+            self._suggestion_state = None
+            self._suggestion_pos = None
+            return
+        highlight = max(0, min(highlight, len(words) - 1))
+        ansi = self.controller.mode == "bijoy_ansi"
+        state = (tuple(words), highlight, ansi)
+        if state == self._suggestion_state and pill is not None \
+                and pill.winfo_exists() and pill.winfo_viewable():
+            return      # nothing changed: no redraw, no move
+        if pill is None or not pill.winfo_exists():
+            pill = self._build_suggestion_pill()
+            self._suggestion_state = None
+            self._suggestion_size = (0, 0)
+            self._suggestion_pos = None
+        prev_count = len(self._suggestion_state[0]) \
+            if self._suggestion_state else 0
+        self._suggestion_state = state
+        # Update row labels in place; pack/unpack only when the
+        # row count changes (word 5 rows <-> number 2 rows).
+        for i, (row, _num, label) in enumerate(self._suggestion_rows):
+            if i < len(words):
+                if label.cget("text") != words[i]:
+                    label.configure(text=words[i])
+                if i >= prev_count:
+                    row.pack(fill="x", before=self._suggestion_footer)
+            elif i < prev_count:
+                row.pack_forget()
+                self._suggestion_painted[i] = None
+        self._paint_suggestions(highlight, len(words), ansi)
+        # Size: fixed width; height only from row count.  The
+        # rounded shell is redrawn only when the size changes.
+        width = self._SUGGESTION_WIDTH
+        height = 34 + self._SUGGESTION_ROW_H * len(words)
+        size_changed = (width, height) != self._suggestion_size
+        if size_changed:
+            self._suggestion_size = (width, height)
+            canvas, card, wid = self._suggestion_shell
+            canvas.configure(width=width, height=height)
+            canvas.delete("pill")
+            poly = self._round_rect(canvas, 0, 0, width - 1,
+                                    height - 1, 10, fill=CARD,
+                                    outline=BORDER, tags="pill")
+            canvas.tag_lower(poly)
+            canvas.coords(wid, 10, 4)
+            card.configure(width=width - 20, height=height - 8)
+            card.pack_propagate(False)
+        # Position: follow the caret, but only actually move the
+        # window when the target moved (or it was hidden/resized).
+        screen_w = pill.winfo_screenwidth()
+        screen_h = pill.winfo_screenheight()
         pos = None
         try:
             from win_hook import caret_screen_pos
@@ -1182,16 +1268,29 @@ class KolomApp:
             y = 64
         x = max(0, min(x, screen_w - width - 4))
         y = max(0, min(y, screen_h - height - 4))
-        win.geometry(f"+{x}+{y}")
-        self._suggestion_pill = win
-        self._make_no_activate(win)
-        win.deiconify()
-        win.lift()
+        was_viewable = pill.winfo_viewable()
+        if size_changed or not was_viewable:
+            pill.geometry(f"{width}x{height}+{x}+{y}")
+            self._suggestion_pos = (x, y)
+        elif self._suggestion_pos is None or \
+                abs(x - self._suggestion_pos[0]) > 3 or \
+                abs(y - self._suggestion_pos[1]) > 3:
+            pill.geometry(f"+{x}+{y}")
+            self._suggestion_pos = (x, y)
+        if not was_viewable:
+            pill.deiconify()
+            pill.lift()
 
-    def _preview_suggestion(self, index, paint):
+    def _preview_suggestion(self, index):
         # Hover = same live replace as arrow keys (v1.6.8).
+        if self._suggestion_state is None:
+            return
+        words, _highlight, ansi = self._suggestion_state
+        if not (0 <= index < len(words)):
+            return
         decision = self.controller.preview_suggestion(index)
-        paint(index)
+        self._suggestion_state = (words, index, ansi)
+        self._paint_suggestions(index, len(words), ansi)
         if decision is not None and decision.get("jobs") \
                 and self.hook is not None:
             self.hook.enqueue(decision)

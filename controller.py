@@ -17,7 +17,13 @@ A decision is a dict:
                               3-5 = dictionary suggestions (learned words
                               first, exact word never duplicated).  Shows
                               from the first Bangla letter; rows 1-2 show
-                              even with no dictionary match.
+                              even with no dictionary match.  Pure-digit
+                              input (v1.6.9) shows only 2 rows: row 1 =
+                              English digits as typed ("123"), row 2 =
+                              Bangla digits ("১২৩", selected); no
+                              dictionary rows.  Plain digit keys keep
+                              typing digits then (phone numbers), Alt+1/2
+                              or Tab/click selects.
     suggestion_highlight: int highlighted row index (starts at row 2,
                               the typed word).  Arrow Up/Down moves it
                               AND live-replaces the word in the text with
@@ -110,9 +116,20 @@ def vk_to_token(vk, shift, caps):
 
 def _has_bangla_letter(prefix):
     """Popup gate: at least one real Bangla letter typed (1 letter
-    is enough, v1.6.8; bare kar/digit/punctuation does not open)."""
+    is enough, v1.6.8; bare kar/punctuation does not open)."""
     return any("\u0985" <= ch <= "\u09b9" or "\u09dc" <= ch <= "\u09e1"
                for ch in prefix)
+
+
+_BANGLA_DIGITS = "০১২৩৪৫৬৭৮৯"
+
+
+def _is_bangla_digits(prefix):
+    """Pure-digit segment (v1.6.9): every char a Bangla digit.
+    All Bangla modes already render typed digits as Bangla digits
+    (ANSI stores them as ASCII glyphs, decoded back to Bangla), so
+    the text on screen matches row 2, the selected row."""
+    return bool(prefix) and all(ch in _BANGLA_DIGITS for ch in prefix)
 
 
 def _pass():
@@ -184,6 +201,13 @@ class KeyboardController:
         self._clear_suggestions()
 
     # -- word suggestions ---------------------------------------------------
+    @property
+    def _digit_popup(self):
+        """True while the 2-row number popup (123 / ১২৩) shows."""
+        rows = self.current_suggestions
+        return (len(rows) == 2 and rows[0].isascii()
+                and rows[0].isdigit() and _is_bangla_digits(rows[1]))
+
     def _clear_suggestions(self):
         self.current_suggestions = []
         self.suggestion_highlight = 0
@@ -203,6 +227,17 @@ class KeyboardController:
             self.suggestion_highlight = 0
             return self.current_suggestions
         _segment, prefix = self.engine.current_word()
+        if _is_bangla_digits(prefix):
+            # Number system (Ehasan v1.6.9): no dictionary rows.
+            # Row 1 = English digits as typed, row 2 = Bangla
+            # digits (already in the text, selected by default).
+            raw = self.engine.current_word_raw_keys()
+            if not (raw and raw.isascii() and raw.isdigit()):
+                raw = "".join(str(_BANGLA_DIGITS.index(ch))
+                              for ch in prefix)
+            self.current_suggestions = [raw, prefix]
+            self.suggestion_highlight = 1
+            return self.current_suggestions
         if not _has_bangla_letter(prefix):
             self.current_suggestions = []
             self.suggestion_highlight = 0
@@ -222,6 +257,12 @@ class KeyboardController:
         ANSI-encoded in Bijoy ANSI mode."""
         if not self.current_suggestions:
             return []
+        if self._digit_popup:
+            # Number popup: row 2 must SHOW Bangla digits even in
+            # ANSI mode (encoding them would give ASCII again, so
+            # both rows would look English).  Accept/preview still
+            # encodes internally for the document.
+            return list(self.current_suggestions)
         rows = [self.current_suggestions[0]]
         rest = self.current_suggestions[1:]
         if self.mode == "bijoy_ansi":
@@ -357,7 +398,10 @@ class KeyboardController:
             if digit is not None and digit < len(self.current_suggestions):
                 # Alt+1..5 always; plain 1-5 only when the settings
                 # toggle is on.  Digits past the rows type normally.
-                if alt or (self.number_key_suggestions and not shift):
+                # Number popup: plain digits must keep typing the
+                # number (01712...), so only Alt+1/2 selects there.
+                if alt or (self.number_key_suggestions and not shift
+                           and not self._digit_popup):
                     accepted = self.accept_suggestion(digit)
                     if accepted is not None:
                         return accepted
