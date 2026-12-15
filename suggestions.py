@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sys
+import time
 
 # য+় / ড+় / ঢ+় (two codepoints, as in many corpora) -> single codepoint
 # forms the keyboard itself produces, so prefix matching lines up.
@@ -65,9 +66,18 @@ def is_bengali_word(word):
 class UserWords:
     """Committed-word counts persisted as JSON (corruption-tolerant)."""
 
+    MAX_WORDS = 5000
+
     def __init__(self, path=None, counts=None):
         self.path = path
-        self.counts = dict(counts or {})
+        # counts: word -> {"c": count, "t": last-used epoch}
+        self.counts = {}
+        for k, v in dict(counts or {}).items():
+            if isinstance(v, dict):
+                self.counts[k] = {"c": int(v.get("c", 0)),
+                                  "t": float(v.get("t", 0))}
+            else:
+                self.counts[k] = {"c": int(v), "t": 0.0}
 
     @classmethod
     def load(cls, path):
@@ -76,9 +86,10 @@ class UserWords:
             with open(path, encoding="utf-8") as fh:
                 data = json.load(fh)
             if isinstance(data, dict):
-                counts = {normalize(str(k)): int(v)
+                counts = {normalize(str(k)): v
                           for k, v in data.items()
-                          if isinstance(v, (int, float)) and v > 0}
+                          if (isinstance(v, (int, float)) and v > 0)
+                          or (isinstance(v, dict) and v.get("c", 0) > 0)}
         except Exception:
             counts = {}
         return cls(path, counts)
@@ -87,7 +98,18 @@ class UserWords:
         word = normalize(word.strip())
         if not is_bengali_word(word):
             return False
-        self.counts[word] = self.counts.get(word, 0) + 1
+        entry = self.counts.get(word, {"c": 0, "t": 0.0})
+        entry["c"] += 1
+        entry["t"] = time.time()
+        self.counts[word] = entry
+        if len(self.counts) > self.MAX_WORDS:
+            keep = {k for k, _v in sorted(
+                self.counts.items(),
+                key=lambda kv: (kv[1]["c"], kv[1]["t"]),
+                reverse=True)[:self.MAX_WORDS]}
+            for k in list(self.counts):  # in-place: engine holds ref
+                if k not in keep:
+                    del self.counts[k]
         self.save()
         return True
 
@@ -115,14 +137,33 @@ class SuggestionEngine:
         self.rank = {w: i for i, w in enumerate(self.words)}
         self.sorted_words = sorted(self.words)  # for bisect prefix scan
         self.user_counts = user_counts if user_counts is not None else {}
+        self._cache = {}
 
     def suggest(self, prefix, limit=8):
         prefix = normalize(prefix)
+        sig = tuple(sorted(
+            (w, str(v)) for w, v in self.user_counts.items()
+            if w.startswith(prefix)))
+        key = (prefix, limit, sig)
+        if key in self._cache:
+            return list(self._cache[key])
+        result = self._suggest(prefix, limit)
+        if len(self._cache) > 2000:
+            self._cache.clear()
+        self._cache[key] = list(result)
+        return result
+
+    def _suggest(self, prefix, limit=8):
         if len(prefix) < 2:
             return []
+        def _ct(w):
+            v = self.user_counts.get(w, 0)
+            if isinstance(v, dict):
+                return v.get("c", 0), v.get("t", 0)
+            return v, 0
         learned = [w for w in self.user_counts
                    if w.startswith(prefix) and w != prefix]
-        learned.sort(key=lambda w: (-self.user_counts[w], len(w), w))
+        learned.sort(key=lambda w: (-_ct(w)[0], -_ct(w)[1], len(w), w))
         result = learned[:limit]
         if len(result) >= limit:
             return result

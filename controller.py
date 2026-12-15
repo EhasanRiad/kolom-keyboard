@@ -196,9 +196,10 @@ class KeyboardController:
         # the Bangla word), 2-9 = dictionary words.  When the typed
         # word is itself a dictionary/learned word it leads the
         # dictionary rows (video: 1. rfv, 2. পার highlighted).
+        _rank = getattr(self.suggester, "rank", {})
         if prefix not in words and (
-                prefix in getattr(self.suggester, "rank", {})
-                or prefix in getattr(self.suggester, "user_counts", {})):
+                prefix in getattr(self.suggester, "user_counts", {})
+                or _rank.get(prefix, 10 ** 9) < 2000):
             words = [prefix] + words[:7]
         # Internal row 1 = the Bangla word itself (accept keeps it);
         # only its display is the raw keystrokes.
@@ -248,14 +249,19 @@ class KeyboardController:
         return self.suggestion_highlight
 
     def accept_suggestion(self, index=None):
-        """Accept row `index` (None = highlighted row; Tab/Enter,
+        """Accept row `index` (None = highlighted row; Tab,
         1-9, Alt+1..9, click).  Returns a decision dict, or None."""
         if index is None:
             index = self.suggestion_highlight
         if not (0 <= index < len(self.current_suggestions)):
             return None
         word = self.current_suggestions[index]
-        diff = self.engine.accept_word(word)
+        if index == 0:
+            # Row 1 is the raw English keystrokes; selecting it
+            # inserts that English text (Ehasan: "প্রথম ইংলিশ
+            # সাজেশন সিলেক্ট করলে ইংলিশই দেখাবে").
+            word = self._suggestion_raw_keys or word
+        diff = self.engine.accept_word(word, literal=(index == 0))
         self._clear_suggestions()
         if diff is None:
             return None
@@ -297,7 +303,7 @@ class KeyboardController:
                 self.move_suggestion_highlight(
                     -1 if vk == VK_UP else 1)
                 return self._decision(True, [])
-            if vk in (VK_TAB, VK_RETURN) and not alt and not shift:
+            if vk == VK_TAB and not alt and not shift:
                 accepted = self.accept_suggestion()
                 if accepted is not None:
                     return accepted

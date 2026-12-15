@@ -695,7 +695,11 @@ def render_session(tokens, mode):
     chunks.append(current)
     out = []
     for i, chunk in enumerate(chunks):
-        out.append(render(chunk, mode, provisional=(i == len(chunks) - 1)))
+        if len(chunk) == 1 and chunk[0].startswith("\x01"):
+            out.append(chunk[0][1:])  # literal (English row-1 accept)
+        else:
+            out.append(render(chunk, mode,
+                              provisional=(i == len(chunks) - 1)))
         if i < len(boundaries):
             out.append(boundaries[i])
     return "".join(out)
@@ -801,7 +805,7 @@ class CompositionEngine:
         # fall back to the Bangla prefix.
         return "".join(tokens_for_word(prefix, self.mode))
 
-    def accept_word(self, unicode_word):
+    def accept_word(self, unicode_word, literal=False):
         """Replace the current word with an accepted suggestion plus a
         trailing space; return (backspaces, insert) or None.
 
@@ -833,8 +837,11 @@ class CompositionEngine:
             if tail == segment:
                 break
             start += 1
-        new_tokens = (self.tokens[:start]
-                      + tokens_for_word(unicode_word, self.mode) + [" "])
+        if literal:
+            word_tokens = ["\x01" + unicode_word]
+        else:
+            word_tokens = tokens_for_word(unicode_word, self.mode)
+        new_tokens = self.tokens[:start] + word_tokens + [" "]
         diff = compute_diff(old, new)
         if render_session(new_tokens, self.mode) == new:
             self.tokens = new_tokens
