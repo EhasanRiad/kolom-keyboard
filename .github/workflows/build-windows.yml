@@ -24,7 +24,7 @@ jobs:
       - name: Build KolomKeyboard.exe (onefile, windowed)
         run: >
           pyinstaller --onefile --windowed --name KolomKeyboard
-          --icon kolom.ico --add-data "kolom.ico;." --add-data "words_bn.txt;." main.py
+          --icon kolom.ico --add-data "kolom.ico;." --add-data "words_bn.txt;." --add-data "fonts;fonts" main.py
       - name: Build KolomKeyboard-Setup.exe installer (Inno Setup)
         shell: pwsh
         run: |
@@ -59,13 +59,11 @@ jobs:
 
           **ডাউনলোড:** নিচের ``KolomKeyboard-Setup.exe`` ইনস্টল করুন।
 
-          নতুন v1.3.0:
-          - **সাদা খাতা ডিজাইন:** উষ্ণ সাদা, গভীর সবুজ, লাল ডট — পুরো অ্যাপে।
-          - **মোড ড্রপডাউন:** টপ বারে মেইন ৩ মোড (ইংরেজি, বিজয় ইউনিকোড,
-            বিজয় ANSI); প্রভাত ও ফোনেটিক সেটিংস থেকে চালু করলে যোগ হবে।
-          - **শব্দ সাজেশন:** লিখতে লিখতেই সাজেশন আসবে — Tab দিয়ে প্রথমটা,
-            Alt+1..4 বা ক্লিকে পছন্দেরটা বসবে। আপনার লেখা শব্দ শিখেও রাখে।
-          - টাইপ টেস্ট বক্স বাদ।
+          নতুন v1.5.0:
+          - **ইন-অ্যাপ আপডেট:** নতুন সংস্করণ এলে অ্যাপই জানাবে, এক ক্লিকে আপডেট —
+            আর আনইনস্টল করতে হবে না। ট্রে মেনু ও সেটিংসে "আপডেট চেক করুন"।
+          - **ছোট টপ বার** আর **কার্সরের নিচে সাজেশন**।
+          - **Hind Siliguri ফন্ট** অ্যাপের সঙ্গেই বান্ডেল করা।
 
           শর্টকাট: F12 বাংলা ↔ ইংরেজি, Ctrl+Alt+U বিজয় ইউনিকোড,
           Ctrl+Alt+B বিজয় ANSI, Ctrl+Alt+E ইংরেজি,

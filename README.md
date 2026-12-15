@@ -17,6 +17,16 @@ Word, Chrome, Notepad — সব জায়গায় টাইপ করা
 3. ট্রে আইকনে রাইট-ক্লিক করে মোড বদলানো, টপ বার দেখানো/লুকানো, লেআউট চার্ট,
    কনভার্টার, সেটিংস আর অটো-স্টার্ট চালু/বন্ধ করা যায়।
 
+## আপডেট (v1.5.0+)
+
+- অ্যাপ দিনে একবার (ব্যাকগ্রাউন্ডে) GitHub Releases দেখে; নতুন সংস্করণ থাকলে জানায়।
+  "হ্যাঁ" দিলে ইনস্টলার ডাউনলোড হয়ে চুপচাপ ইনস্টল হয় আর অ্যাপ নিজেই আবার চালু হয় —
+  সেটিংস ও শেখা শব্দ থাকে। ট্রে মেনুর **আপডেট চেক করুন** বা সেটিংসের বোতামে হাতে চেক করা যায়।
+- সেটিংসের "স্বয়ংক্রিয় আপডেট" বন্ধ করলে শুধু হাতে চেক হবে।
+- ডেভেলপারের কাজ: `version.py`-তে `GITHUB_REPO = "ইউজার/রিপো"` দিন; নতুন রিলিজে
+  শুধু `APP_VERSION` বাড়িয়ে পুশ করুন — Actions নতুন `KolomKeyboard-Setup.exe` রিলিজ করবে।
+  (প্রথমবার v1.5.0 হাতে ইনস্টল করতে হবে; এর পর থেকে আপডেট অ্যাপের ভেতর থেকেই।)
+
 ## কম্প্যাক্ট টপ বার ও কার্সরে সাজেশন (v1.4.0)
 
 - **টপ বার** এখন মাত্র ~৩৪px উঁচু ছোট পিল: লোগো, রঙিন ডটসহ মোডের নাম (ক্লিকে মোড তালিকা),
@@ -158,7 +168,7 @@ Word, Chrome, Notepad — সব জায়গায় টাইপ করা
 ```bash
 python -m unittest discover -s tests   # ইঞ্জিন টেস্ট (যেকোনো OS-এ চলে)
 pip install -r requirements.txt pyinstaller
-pyinstaller --onefile --windowed --name KolomKeyboard --icon kolom.ico --add-data "kolom.ico;." --add-data "words_bn.txt;." main.py
+pyinstaller --onefile --windowed --name KolomKeyboard --icon kolom.ico --add-data "kolom.ico;." --add-data "words_bn.txt;." --add-data "fonts;fonts" main.py
 ```
 
 GitHub-এ পুশ দিলেই Actions Windows-এ বিল্ড করে সরাসরি Release-এ
@@ -172,6 +182,8 @@ GitHub-এ পুশ দিলেই Actions Windows-এ বিল্ড কর�
 `app.py` (ট্রে/UI) শুধু Windows-এ চলে।
 
 ## লাইসেন্স নোট
+
+**Hind Siliguri** ফন্ট (`fonts/`) SIL Open Font License 1.1-এর অধীনে — Indian Type Foundry; লাইসেন্স `fonts/OFL.txt`। অ্যাপ চালুর সময় ফন্টটি শুধু ওই প্রসেসের জন্য লোড হয়, সিস্টেমে ইনস্টল হয় না।
 
 শব্দ তালিকা (`words_bn.txt`) তৈরি FrequencyWords প্রকল্পের বাংলা
 তালিকা (OpenSubtitles কর্পাস) থেকে —

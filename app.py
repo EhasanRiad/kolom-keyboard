@@ -22,7 +22,8 @@ import time
 import webbrowser
 
 from version import (APP_NAME, APP_NAME_BN, APP_VERSION, DEVELOPER_NAME,
-                     DEVELOPER_URL)
+                     DEVELOPER_URL, GITHUB_REPO)
+import updater
 from engine import MODES, MODE_LABELS_BN, MODE_LETTERS
 from controller import KeyboardController, MAIN_MODES, OPTIONAL_MODES
 from suggestions import SuggestionEngine, UserWords, load_words
@@ -92,7 +93,26 @@ SHORTCUT_ROWS = (
 ANSI_FONT_NOTE = ("নোট: বিজয় (ANSI) মোডে লেখা SutonnyMJ এনকোডিংয়ে ওঠে। "
                   "Word-এ বাংলা দেখতে PC-তে SutonnyMJ ফন্ট ইনস্টল থাকতে হবে "
                   "(ফন্টটি লাইসেন্সের কারণে অ্যাপের সঙ্গে দেওয়া হয়নি)।")
-FONT_PREFERENCE = ("Hind Siliguri", "Nirmala UI", "Segoe UI")
+FONT_PREFERENCE = ("Hind Siliguri", "Nirmala UI", "Segoe UI")  # Hind Siliguri is bundled in fonts/
+
+
+def load_bundled_fonts():
+    """Register the bundled Hind Siliguri fonts for this process only
+    (no install, no admin) so the UI looks the same on every PC."""
+    try:
+        import ctypes
+        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        folder = os.path.join(base, "fonts")
+        add = ctypes.windll.gdi32.AddFontResourceExW
+        add.argtypes = [ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_void_p]
+        FR_PRIVATE = 0x10
+        count = 0
+        for name in sorted(os.listdir(folder)):
+            if name.lower().endswith(".ttf"):
+                count += add(os.path.join(folder, name), FR_PRIVATE, None)
+        return count
+    except Exception:
+        return 0
 
 
 def _hex(rgb):
@@ -116,7 +136,9 @@ def load_settings():
     defaults = {"mode": "bijoy_unicode", "indicator": True,
                 "topbar": True, "topbar_x": None, "topbar_y": None,
                 "probhat_enabled": False, "phonetic_enabled": False,
-                "suggestions_enabled": True}
+                "suggestions_enabled": True,
+                "auto_update": True, "skipped_version": "",
+                "last_update_check": 0}
     try:
         with open(settings_path(), encoding="utf-8") as fh:
             data = json.load(fh)
@@ -205,6 +227,7 @@ class KolomApp:
         import tkinter as tk
         import tkinter.font as tkfont
         self.tk = tk
+        load_bundled_fonts()   # must run before the Tk root is created
         self.settings = load_settings()
         self.user_words = UserWords.load(os.path.join(
             os.path.dirname(settings_path()), "user_words.json"))
@@ -236,6 +259,8 @@ class KolomApp:
         self._dropdown = None
         self._suggestion_pill = None
         self._last_click = None
+        self._update_win = None
+        self._update_busy = False
         self._topbar_drag = None
         self.tray = None
         self.hook = None
@@ -415,6 +440,7 @@ class KolomApp:
         threading.Thread(target=self._run_tray, daemon=True,
                          name="kolom-tray").start()
         self.root.after(30, self._poll_events)
+        self.root.after(20000, self._auto_update_tick)
         # Floating top bar (Bijoy Bayanno / Kontho style), shown by default.
         if self.settings.get("topbar", True):
             self.root.after(100, self._show_topbar)
@@ -456,6 +482,9 @@ class KolomApp:
                              lambda icon, item: self.events.put(("open", "converter"))),
             pystray.MenuItem("সেটিংস",
                              lambda icon, item: self.events.put(("open", "settings"))),
+            pystray.MenuItem(
+                "আপডেট চেক করুন",
+                lambda icon, item: self.events.put(("update_check", True))),
             pystray.MenuItem(
                 "Windows চালুর সঙ্গে অটো-স্টার্ট",
                 lambda icon, item: self.events.put(("autostart", None)),
@@ -510,6 +539,20 @@ class KolomApp:
                     self.user_words.learn(payload)
                 elif kind == "mouse_click":
                     self._on_mouse_click(*payload)
+                elif kind == "update_check":
+                    self._start_update_check(manual=payload)
+                elif kind == "update_found":
+                    self._on_update_found(*payload)
+                elif kind == "update_none":
+                    self._update_message("আপনি সর্বশেষ সংস্করণেই আছেন "
+                                         f"(v{APP_VERSION})।")
+                elif kind == "update_error":
+                    self._update_message(payload, error=True)
+                elif kind == "update_progress":
+                    self._update_progress(payload)
+                elif kind == "update_ready":
+                    if self._install_update(payload):
+                        return
                 elif kind == "error":
                     from tkinter import messagebox
                     messagebox.showerror(APP_NAME_BN, payload)
@@ -535,6 +578,131 @@ class KolomApp:
                 win._mode_var.set(mode)
             if hasattr(win, "_refresh_mode_cards"):
                 win._refresh_mode_cards()
+
+    # -- self-update ------------------------------------------------------------
+    def _auto_update_tick(self):
+        """Quiet background check at most once a day."""
+        try:
+            due = time.time() - float(self.settings.get("last_update_check", 0)) \
+                > 20 * 3600
+            if self.settings.get("auto_update", True) and due \
+                    and updater.repo_configured(GITHUB_REPO):
+                self._start_update_check(manual=False)
+        finally:
+            self.root.after(3600 * 1000, self._auto_update_tick)
+
+    def _start_update_check(self, manual):
+        if self._update_busy:
+            return
+        self._update_busy = True
+        if not manual:
+            self.settings["last_update_check"] = time.time()
+            save_settings(self.settings)
+
+        def work():
+            try:
+                info = updater.fetch_latest(GITHUB_REPO)
+                if updater.is_newer(info["version"], APP_VERSION):
+                    self.events.put(("update_found", (info, manual)))
+                elif manual:
+                    self.events.put(("update_none", None))
+            except updater.UpdateError as exc:
+                if manual:
+                    self.events.put(("update_error", str(exc)))
+            except Exception:
+                if manual:
+                    self.events.put(("update_error",
+                                     "আপডেট চেক করা যায়নি।"))
+            finally:
+                self._update_busy = False
+
+        threading.Thread(target=work, daemon=True, name="kolom-update").start()
+
+    def _update_message(self, text, error=False):
+        from tkinter import messagebox
+        (messagebox.showwarning if error else messagebox.showinfo)(
+            APP_NAME_BN, text)
+
+    def _on_update_found(self, info, manual):
+        from tkinter import messagebox
+        if not manual and info["version"] == self.settings.get("skipped_version"):
+            return
+        notes = info["notes"][:500] + ("…" if len(info["notes"]) > 500 else "")
+        text = (f"নতুন সংস্করণ v{info['version']} এসেছে "
+                f"(আপনার v{APP_VERSION})।\n\n"
+                + (notes + "\n\n" if notes else "")
+                + "এখনই আপডেট করবেন? অ্যাপ নিজেই বন্ধ হয়ে নতুন সংস্করণে "
+                  "আবার চালু হবে; আপনার সেটিংস ও শেখা শব্দ থাকবে।")
+        if messagebox.askyesno(APP_NAME_BN, text):
+            self._start_download(info)
+        elif not manual:
+            self.settings["skipped_version"] = info["version"]
+            save_settings(self.settings)
+
+    def _start_download(self, info):
+        tk = self.tk
+        win = tk.Toplevel(self.root)
+        win.title(APP_NAME_BN)
+        win.configure(bg=BG)
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        tk.Label(win, text=f"v{info['version']} ডাউনলোড হচ্ছে…",
+                 font=self._f(11, True), fg=INK, bg=BG).pack(
+            padx=28, pady=(20, 8))
+        bar = tk.Canvas(win, width=300, height=10, bg=BORDER,
+                        highlightthickness=0, bd=0)
+        bar.pack(padx=28)
+        fill = bar.create_rectangle(0, 0, 0, 10, fill=GREEN, outline="")
+        pct = tk.Label(win, text="0%", font=self._f(9), fg=MUTED, bg=BG)
+        pct.pack(pady=(8, 18))
+        win._bar, win._fill, win._pct = bar, fill, pct
+        self._update_win = win
+        win.update_idletasks()
+        x = (win.winfo_screenwidth() - win.winfo_reqwidth()) // 2
+        y = (win.winfo_screenheight() - win.winfo_reqheight()) // 3
+        win.geometry(f"+{x}+{y}")
+        win.protocol("WM_DELETE_WINDOW", lambda: None)
+
+        def work():
+            try:
+                path = updater.download(
+                    info, progress=lambda p: self.events.put(
+                        ("update_progress", p)))
+                self.events.put(("update_ready", path))
+            except updater.UpdateError as exc:
+                self.events.put(("update_progress", -1))
+                self.events.put(("update_error", str(exc)))
+            except Exception:
+                self.events.put(("update_progress", -1))
+                self.events.put(("update_error", "আপডেট ব্যর্থ হয়েছে।"))
+
+        threading.Thread(target=work, daemon=True,
+                         name="kolom-download").start()
+
+    def _update_progress(self, percent):
+        win = self._update_win
+        if win is None or not win.winfo_exists():
+            return
+        if percent < 0:
+            win.destroy()
+            self._update_win = None
+            return
+        win._bar.coords(win._fill, 0, 0, 3 * percent, 10)
+        win._pct.configure(text=f"{percent}%")
+
+    def _install_update(self, path):
+        if self._update_win is not None and self._update_win.winfo_exists():
+            self._update_win.destroy()
+            self._update_win = None
+        try:
+            updater.launch_installer(path)
+        except Exception:
+            self._update_message("ইনস্টলার চালু করা যায়নি।", error=True)
+            return False
+        # Quit now so the installer can replace KolomKeyboard.exe; it
+        # relaunches the app (in the tray) when it finishes.
+        self.quit()
+        return True
 
     # -- floating mode indicator ----------------------------------------------
     def _show_indicator(self, mode):
@@ -1069,6 +1237,13 @@ class KolomApp:
                 self.controller.current_suggestions = []
                 self._show_suggestions([])
 
+        autoupd_var = tk.BooleanVar(
+            value=self.settings.get("auto_update", True))
+
+        def toggle_autoupd():
+            self.settings["auto_update"] = autoupd_var.get()
+            save_settings(self.settings)
+
         redraws = [
             self._switch_row(inner, "প্রভাত মোড",
                              "টপ বারের ড্রপডাউনে যোগ করুন", probhat_var,
@@ -1089,7 +1264,13 @@ class KolomApp:
             self._switch_row(inner, "অটো-স্টার্ট",
                              "Windows চালুর সঙ্গে কলম চালু হোক",
                              autostart_var, toggle_autostart),
+            self._switch_row(inner, "স্বয়ংক্রিয় আপডেট",
+                             f"নতুন সংস্করণ এলে জানাবে · বর্তমান v{APP_VERSION}",
+                             autoupd_var, toggle_autoupd),
         ]
+        self._button(inner, "এখনই আপডেট চেক করুন",
+                     lambda: self._start_update_check(manual=True)
+                     ).pack(anchor="w", pady=(10, 0))
         win._refresh_switches = lambda: [r() for r in redraws]
 
         # --- shortcuts ---------------------------------------------------------
