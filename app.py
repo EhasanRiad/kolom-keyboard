@@ -18,6 +18,7 @@ import os
 import queue
 import sys
 import threading
+import time
 import webbrowser
 
 from version import (APP_NAME, APP_NAME_BN, APP_VERSION, DEVELOPER_NAME,
@@ -231,8 +232,10 @@ class KolomApp:
         self._indicator_after = None
         self._topbar = None
         self._dropdown_btn = None
+        self._mode_dot = None
         self._dropdown = None
         self._suggestion_pill = None
+        self._last_click = None
         self._topbar_drag = None
         self.tray = None
         self.hook = None
@@ -540,13 +543,13 @@ class KolomApp:
             win = tk.Toplevel(self.root)
             win.overrideredirect(True)
             win.attributes("-topmost", True)
-            win.configure(bg=BAR_BORDER)
-            inner = tk.Frame(win, bg=CARD, padx=16, pady=9)
+            win.configure(bg="#14201B")
+            inner = tk.Frame(win, bg="#14201B", padx=16, pady=8)
             inner.pack(fill="both", expand=True, padx=1, pady=1)
-            dot = tk.Label(inner, text="●", font=self._f(11), bg=CARD)
+            dot = tk.Label(inner, text="●", font=self._f(11), bg="#14201B")
             dot.pack(side="left", padx=(0, 8))
-            label = tk.Label(inner, text="", font=self._f(12, True),
-                             fg=INK, bg=CARD)
+            label = tk.Label(inner, text="", font=self._f(11, True),
+                             fg="white", bg="#14201B")
             label.pack(side="left")
             win._dot = dot
             win._label = label
@@ -590,68 +593,97 @@ class KolomApp:
         self._topbar.deiconify()
         self._topbar.lift()
 
+    # -- rounded borderless windows (pill shapes) ------------------------------
+    _KEY = "#010101"   # transparent colour key (Windows only)
+
+    def _shell(self, win):
+        """Make `win` a rounded-shape host: returns (canvas, inner frame).
+        Call _finish_shell() after the inner widgets are packed."""
+        tk = self.tk
+        win.configure(bg=self._KEY)
+        try:
+            win.attributes("-transparentcolor", self._KEY)
+        except Exception:
+            win.configure(bg=BORDER)   # non-Windows fallback: square
+        canvas = tk.Canvas(win, bg=self._KEY, highlightthickness=0, bd=0)
+        canvas.pack()
+        inner = tk.Frame(canvas, bg=CARD)
+        window_id = canvas.create_window(0, 0, window=inner, anchor="nw")
+        return canvas, inner, window_id
+
+    def _finish_shell(self, canvas, inner, window_id, radius, pad_x, pad_y,
+                      fill=CARD, border=BORDER):
+        inner.update_idletasks()
+        width = inner.winfo_reqwidth() + 2 * pad_x
+        height = inner.winfo_reqheight() + 2 * pad_y
+        canvas.configure(width=width, height=height)
+        poly = self._round_rect(canvas, 0, 0, width - 1, height - 1, radius,
+                                fill=fill, outline=border, tags="pill")
+        canvas.tag_lower(poly)
+        canvas.coords(window_id, pad_x, pad_y)
+        inner.configure(bg=fill)
+        return width, height
+
+    # -- top bar (compact, 34px) ---------------------------------------------
     def _build_topbar(self):
         tk = self.tk
         win = tk.Toplevel(self.root)
         win.overrideredirect(True)
         win.attributes("-topmost", True)
-        win.configure(bg=BAR_BORDER)  # 1px warm border via padding below
-        bar = tk.Frame(win, bg=BAR_BG, padx=10, pady=7)
-        bar.pack(fill="both", expand=True, padx=1, pady=1)
+        canvas, bar, wid = self._shell(win)
+        bar.configure(bg=BAR_BG)
 
-        logo = tk.Label(bar, text="ক", font=self._f(15, True),
-                        fg="white", bg=GREEN, padx=10, pady=3)
-        logo.pack(side="left")
-        name = tk.Label(bar, text="কলম", font=self._f(12, True),
-                        fg=INK, bg=BAR_BG)
-        name.pack(side="left", padx=(8, 2))
-        dot = tk.Label(bar, text="●", font=self._f(8), fg=RED, bg=BAR_BG)
-        dot.pack(side="left", padx=(0, 4))
-        divider = tk.Frame(bar, bg=BORDER, width=1)
-        divider.pack(side="left", fill="y", padx=6, pady=4)
+        logo = tk.Label(bar, text="ক", font=self._f(11, True), fg="white",
+                        bg=GREEN, width=2)
+        logo.pack(side="left", padx=(0, 6), ipady=0)
 
-        # Mode dropdown (main 3 + enabled optional modes)
-        outline = tk.Frame(bar, bg=GREEN)
-        outline.pack(side="left")
+        self._mode_dot = tk.Label(bar, text="●", font=self._f(8),
+                                  fg=_hex(MODE_COLORS["bijoy_unicode"]),
+                                  bg=BAR_BG, cursor="hand2")
+        self._mode_dot.pack(side="left", padx=(0, 0))
+        self._mode_dot.bind("<Button-1>", lambda e: self._toggle_dropdown())
         self._dropdown_btn = tk.Button(
-            outline, text="", font=self._f(10, True), relief="flat", bd=0,
-            padx=14, pady=6, takefocus=0, cursor="hand2",
-            bg="#F2F8F4", fg=INK,
-            activebackground=SOFT, activeforeground=INK,
-            command=self._toggle_dropdown)
-        self._dropdown_btn.pack(padx=1, pady=1)
-        self._hover(self._dropdown_btn, "#F2F8F4", SOFT)
+            bar, text="", font=self._f(9, True), relief="flat", bd=0,
+            padx=6, pady=2, takefocus=0, cursor="hand2", anchor="w",
+            bg=BAR_BG, fg=INK, activebackground=BAR_HOVER,
+            activeforeground=INK, command=self._toggle_dropdown)
+        self._dropdown_btn.pack(side="left")
+        self._hover(self._dropdown_btn, BAR_BG, BAR_HOVER)
 
-        divider2 = tk.Frame(bar, bg=BORDER, width=1)
-        divider2.pack(side="left", fill="y", padx=6, pady=4)
+        keycap = tk.Label(bar, text="F12", font=("Consolas", 8, "bold"),
+                          fg=BAR_MUTED, bg="#FAF8F2", padx=4,
+                          highlightthickness=1, highlightbackground="#D9D4C5")
+        keycap.pack(side="left", padx=(4, 6))
+        tk.Frame(bar, bg=BORDER, width=1, height=16).pack(
+            side="left", padx=(0, 4))
 
-        for symbol, action in (("⇄", "converter"),
-                               ("⌨", "chart"),
-                               ("⚙", "settings")):
-            btn = tk.Button(bar, text=symbol,
-                            font=("Segoe UI Symbol", 13),
-                            relief="flat", bd=0, padx=9, pady=3,
-                            takefocus=0, cursor="hand2",
-                            bg=BAR_BG, fg=BAR_MUTED,
-                            activebackground=BAR_HOVER,
+        symbols = (("⇄", "converter"), ("⌨", "chart"), ("⚙", "settings"))
+        for symbol, action in symbols:
+            btn = tk.Button(bar, text=symbol, font=("Segoe UI Symbol", 10),
+                            relief="flat", bd=0, padx=5, pady=0,
+                            takefocus=0, cursor="hand2", bg=BAR_BG,
+                            fg=BAR_MUTED, activebackground=BAR_HOVER,
                             activeforeground=INK,
                             command=(lambda a: lambda: self._open_window(a))(action))
             btn.pack(side="left", padx=1)
-            btn.bind("<Enter>", lambda e, b=btn: b.configure(
-                bg=BAR_HOVER, fg=INK))
-            btn.bind("<Leave>", lambda e, b=btn: b.configure(
-                bg=BAR_BG, fg=BAR_MUTED))
-        hide = tk.Button(bar, text="—", font=self._f(12, True),
-                         relief="flat", bd=0, padx=9, pady=4, takefocus=0,
-                         cursor="hand2", bg=BAR_BG, fg=BAR_MUTED,
-                         activebackground=BAR_HOVER, activeforeground=INK,
+            btn.bind("<Enter>", lambda e, b=btn: b.configure(bg=BAR_HOVER, fg=INK))
+            btn.bind("<Leave>", lambda e, b=btn: b.configure(bg=BAR_BG, fg=BAR_MUTED))
+        hide = tk.Button(bar, text="—", font=self._f(10, True), relief="flat",
+                         bd=0, padx=5, pady=0, takefocus=0, cursor="hand2",
+                         bg=BAR_BG, fg=BAR_MUTED, activebackground=BAR_HOVER,
+                         activeforeground=INK,
                          command=lambda: self._set_topbar_visible(False))
         hide.pack(side="left", padx=1)
         hide.bind("<Enter>", lambda e: hide.configure(bg=BAR_HOVER, fg=INK))
         hide.bind("<Leave>", lambda e: hide.configure(bg=BAR_BG, fg=BAR_MUTED))
 
-        # Drag by the logo / name / bar background; position is remembered.
-        for widget in (bar, logo, name, dot):
+        self._topbar_canvas = canvas
+        self._topbar_shell = (bar, wid)
+        self._topbar = win
+        self._topbar_size()
+
+        # Drag by the logo / F12 key / bar background; position remembered.
+        for widget in (canvas, bar, logo, keycap):
             widget.bind("<ButtonPress-1>", self._topbar_drag_start)
             widget.bind("<B1-Motion>", self._topbar_drag_move)
             widget.bind("<ButtonRelease-1>", self._topbar_drag_end)
@@ -660,11 +692,19 @@ class KolomApp:
         x, y = self.settings.get("topbar_x"), self.settings.get("topbar_y")
         if not isinstance(x, int) or not isinstance(y, int):
             x = max(0, (win.winfo_screenwidth() - win.winfo_reqwidth()) // 2)
-            y = 10
+            y = 8
         win.geometry(f"+{x}+{y}")
-        self._topbar = win
         # Clicking the bar must never steal focus from Word/Chrome.
         self._make_no_activate(win)
+
+    def _topbar_size(self):
+        """(Re)draw the pill background to fit the bar's current content."""
+        bar, wid = self._topbar_shell
+        canvas = self._topbar_canvas
+        canvas.delete("pill")
+        width, height = self._finish_shell(
+            canvas, bar, wid, 17, 5, 3, fill=BAR_BG, border=BAR_BORDER)
+        self._topbar.geometry(f"{width}x{height}")
 
     def _topbar_choose(self, mode):
         self.controller.set_mode(mode)
@@ -673,8 +713,11 @@ class KolomApp:
     def _refresh_topbar(self):
         if self._dropdown_btn is not None:
             try:
+                self._mode_dot.configure(
+                    fg=_hex(MODE_COLORS[self.controller.mode]))
                 self._dropdown_btn.configure(
-                    text=f"● {TOPBAR_LABELS[self.controller.mode]}  ▾")
+                    text=TOPBAR_LABELS[self.controller.mode], fg=INK)
+                self._topbar_size()
             except Exception:
                 pass
 
@@ -724,8 +767,8 @@ class KolomApp:
                                 [w.configure(bg=CARD) for w in (r,) + ws])
         win.update_idletasks()
         if self._topbar is not None and self._topbar.winfo_exists():
-            x = self._topbar.winfo_x() + 110
-            y = (self._topbar.winfo_y() + self._topbar.winfo_height() + 6)
+            x = self._topbar.winfo_x() + 34
+            y = (self._topbar.winfo_y() + self._topbar.winfo_height() + 4)
         else:
             x, y = 100, 60
         win.geometry(f"+{x}+{y}")
@@ -743,6 +786,8 @@ class KolomApp:
         x, y = pill.winfo_x(), pill.winfo_y()
         return (x, y, x + pill.winfo_width(), y + pill.winfo_height())
 
+    SUGGESTION_KEYS = ("Tab", "Alt 2", "Alt 3", "Alt 4")
+
     def _show_suggestions(self, words):
         tk = self.tk
         if not words:
@@ -756,47 +801,63 @@ class KolomApp:
         win = tk.Toplevel(self.root)
         win.overrideredirect(True)
         win.attributes("-topmost", True)
-        win.configure(bg=BORDER)
-        bar = tk.Frame(win, bg=CARD, padx=6, pady=5)
-        bar.pack(fill="both", expand=True, padx=1, pady=1)
+        canvas, card, wid = self._shell(win)
         for index, word in enumerate(words[:4]):
-            if index == 0:
-                chip = tk.Button(
-                    bar, text=word, font=self._f(11, True), relief="flat",
-                    bd=0, padx=14, pady=5, takefocus=0, cursor="hand2",
-                    bg=GREEN, fg="white", activebackground=GREEN_DARK,
-                    activeforeground="white",
-                    command=(lambda i: lambda: self._accept_suggestion(i))(index))
-            else:
-                chip = tk.Button(
-                    bar, text=word, font=self._f(11), relief="flat", bd=0,
-                    padx=14, pady=5, takefocus=0, cursor="hand2",
-                    bg="#F3EFE3", fg=INK, activebackground=BAR_HOVER,
-                    activeforeground=INK,
-                    command=(lambda i: lambda: self._accept_suggestion(i))(index))
-                self._hover(chip, "#F3EFE3", BAR_HOVER)
-            chip.pack(side="left", padx=2)
-        tk.Label(bar, text="Tab", font=("Consolas", 8), fg=MUTED,
-                 bg=CARD).pack(side="left", padx=(6, 4))
-        win.update_idletasks()
-        width, height = win.winfo_reqwidth(), win.winfo_reqheight()
+            first = index == 0
+            bg = GREEN if first else CARD
+            fg = "white" if first else INK
+            hover = GREEN_DARK if first else BAR_HOVER
+            row = tk.Frame(card, bg=bg, cursor="hand2")
+            row.pack(fill="x", pady=1)
+            label = tk.Label(row, text=word, font=self._f(11, first),
+                             fg=fg, bg=bg, anchor="w", padx=10, pady=5)
+            label.pack(side="left", fill="x", expand=True)
+            cap = tk.Label(
+                row, text=self.SUGGESTION_KEYS[index],
+                font=("Consolas", 8, "bold"),
+                fg="white" if first else BAR_MUTED,
+                bg=GREEN_DARK if first else "#FAF8F2", padx=4,
+                highlightthickness=1,
+                highlightbackground=GREEN if first else "#D9D4C5")
+            cap.pack(side="right", padx=(18, 8))
+            parts = (row, label, cap)
+            for widget in parts:
+                widget.bind("<Button-1>", (lambda i: lambda e:
+                            self._accept_suggestion(i))(index))
+                if not first:
+                    widget.bind("<Enter>", lambda e, p=parts, h=hover:
+                                p[0].configure(bg=h) or p[1].configure(bg=h))
+                    widget.bind("<Leave>", lambda e, p=parts:
+                                p[0].configure(bg=CARD) or p[1].configure(bg=CARD))
+        tk.Frame(card, bg=BORDER, height=1).pack(fill="x", pady=(4, 0))
+        tk.Label(card, text="Esc লুকান", font=self._f(8), fg=MUTED,
+                 bg=CARD, anchor="w", padx=10, pady=3).pack(fill="x")
+        width, height = self._finish_shell(canvas, card, wid, 12, 6, 6)
+        win.geometry(f"{width}x{height}")
+        screen_w, screen_h = win.winfo_screenwidth(), win.winfo_screenheight()
         pos = None
         try:
             from win_hook import caret_screen_pos
             pos = caret_screen_pos()
         except Exception:
             pos = None
+        if pos is None and self._last_click is not None \
+                and time.time() - self._last_click[2] < 180:
+            # App exposes no caret (Chrome etc.): use where they last clicked.
+            pos = (self._last_click[0], self._last_click[1] + 14)
         if pos is not None:
-            x, y = pos[0], pos[1] + 4
+            x, y = pos[0], pos[1] + 6
+            if y + height > screen_h - 8:      # no room below: flip above
+                y = pos[1] - height - 30
         elif self._topbar is not None and self._topbar.winfo_exists() \
                 and self._topbar.winfo_viewable():
             x = self._topbar.winfo_x()
             y = self._topbar.winfo_y() + self._topbar.winfo_height() + 6
         else:
-            x = max(0, (win.winfo_screenwidth() - width) // 2)
+            x = max(0, (screen_w - width) // 2)
             y = 64
-        x = max(0, min(x, win.winfo_screenwidth() - width - 4))
-        y = max(0, min(y, win.winfo_screenheight() - height - 4))
+        x = max(0, min(x, screen_w - width - 4))
+        y = max(0, min(y, screen_h - height - 4))
         win.geometry(f"+{x}+{y}")
         self._suggestion_pill = win
         self._make_no_activate(win)
@@ -814,6 +875,7 @@ class KolomApp:
             self.user_words.learn(decision["committed"])
 
     def _on_mouse_click(self, x, y):
+        self._last_click = (x, y, time.time())
         # Close the dropdown when clicking anywhere outside it/top bar.
         for win in (self._dropdown, self._topbar):
             if win is not None and win.winfo_exists() \
