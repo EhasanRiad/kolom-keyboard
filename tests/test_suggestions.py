@@ -36,7 +36,7 @@ class DictionaryTest(unittest.TestCase):
 
     def test_dictionary_size_and_coverage(self):
         self.assertGreaterEqual(len(self.words), 5000)
-        self.assertLessEqual(len(self.words), 15000)
+        self.assertGreaterEqual(len(self.words), 40000)
         for word in ("আমার", "আমাদের", "আমাকে", "বাংলাদেশ", "স্কুল",
                      "শিক্ষক", "ছাত্র", "কোচিং"):
             self.assertIn(word, self.words)
@@ -71,7 +71,8 @@ class RankingAndLearningTest(unittest.TestCase):
             self.assertFalse(store.learn("২০২৬"))      # digits
             self.assertFalse(store.learn("কি"))         # too short
             again = UserWords.load(path)
-            self.assertEqual(again.counts.get("কোচিং"), 2)
+            self.assertEqual(again.counts["কোচিং"]["c"], 2)
+            self.assertGreater(again.counts["কোচিং"]["t"], 0)
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write("{corrupt json")
             self.assertEqual(UserWords.load(path).counts, {})
@@ -226,21 +227,22 @@ class KonthoStyleTest(unittest.TestCase):
         d = ctl.handle_key(VK_DOWN)                 # wraps to first
         self.assertEqual(d["suggestion_highlight"], 0)
 
-    def test_enter_accepts_highlighted(self):
+    def test_enter_sends_never_accepts(self):
+        # Ehasan: Enter = message send; typed word already there.
         ctl = self._controller()
-        type_keys(ctl, "gfmf")
-        ctl.handle_key(VK_DOWN)                     # highlight আমাদের
+        type_keys(ctl, "gfmf")                      # আমা, popup open
+        self.assertTrue(ctl.current_suggestions)
         decision = ctl.handle_key(VK_RETURN)
-        self.assertTrue(decision["suppress"])
-        self.assertEqual(decision["committed"], "আমাদের")
-        self.assertEqual(ctl.engine.emitted, "আমাদের ")
+        self.assertEqual(decision["committed"], "আমা")   # learn typed
+        self.assertEqual(ctl.engine.emitted, "আমা\n")    # sent/newline
+        self.assertEqual(ctl.current_suggestions, [])
 
     def test_number_key_selects_row(self):
         ctl = self._controller()
         type_keys(ctl, "rfv")                       # পার
-        decision = ctl.handle_key(ord("1"))         # exact row
-        self.assertEqual(decision["committed"], "পার")
-        self.assertEqual(ctl.engine.emitted, "পার ")
+        decision = ctl.handle_key(ord("1"))         # English row
+        self.assertEqual(decision["committed"], "rfv")
+        self.assertEqual(ctl.engine.emitted, "rfv ")
         ctl2 = self._controller()
         d = type_keys(ctl2, "rfv")
         row3 = d["suggestions"][2]
@@ -304,12 +306,12 @@ class RawKeyRowTest(unittest.TestCase):
         self.assertEqual(ctl.suggestion_display(),
                          ctl.display_suggestions())
 
-    def test_accept_row1_keeps_bangla_word(self):
+    def test_accept_row1_inserts_english(self):
         ctl = self._controller()
         type_keys(ctl, "rfv")
         decision = ctl.handle_key(ord("1"))         # raw-keys row
-        self.assertEqual(decision["committed"], "পার")   # learning: Bangla
-        self.assertEqual(ctl.engine.emitted, "পার ")
+        self.assertEqual(decision["committed"], "rfv")
+        self.assertEqual(ctl.engine.emitted, "rfv ")
 
     def test_backspace_updates_raw_keys(self):
         ctl = self._controller()
@@ -392,3 +394,51 @@ class EnabledModesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class V166Test(unittest.TestCase):
+    def _ctl(self):
+        return KeyboardController(
+            "bijoy_unicode", enabled_modes=MAIN_MODES,
+            suggester=SuggestionEngine(load_words()))
+
+    def test_row1_tab_and_click_insert_english(self):
+        ctl = self._ctl(); type_keys(ctl, "rfv")
+        ctl.set_suggestion_highlight(0)
+        d = ctl.handle_key(VK_TAB)
+        self.assertEqual(ctl.engine.emitted, "rfv ")
+        ctl2 = self._ctl(); type_keys(ctl2, "rfv")
+        d2 = ctl2.accept_suggestion(0)          # click path
+        self.assertEqual(ctl2.engine.emitted, "rfv ")
+
+    def test_enter_commits_and_learns_typed_word(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = UserWords.load(os.path.join(tmp, "u.json"))
+            ctl = KeyboardController(
+                "bijoy_unicode", enabled_modes=MAIN_MODES,
+                suggester=SuggestionEngine(load_words(),
+                                           user_counts=store.counts))
+            type_keys(ctl, "rfv")
+            d = ctl.handle_key(VK_RETURN)
+            self.assertEqual(d["committed"], "পার")
+            store.learn(d["committed"])
+            again = UserWords.load(os.path.join(tmp, "u.json"))
+            self.assertEqual(again.counts["পার"]["c"], 1)
+
+    def test_learned_ranking_count_then_recency(self):
+        counts = {"আমাদের": {"c": 5, "t": 100},
+                  "আমাকে": {"c": 5, "t": 200},
+                  "আমার": {"c": 9, "t": 50}}
+        e = SuggestionEngine(load_words(), user_counts=counts)
+        self.assertEqual(e.suggest("আমা")[:3],
+                         ["আমার", "আমাকে", "আমাদের"])
+
+    def test_dictionary_big_and_fast(self):
+        import time
+        words = load_words()
+        self.assertGreaterEqual(len(words), 40000)
+        e = SuggestionEngine(words)
+        start = time.perf_counter()
+        for p in ("পা", "আমা", "বাং", "অর্ডা", "কো"):
+            e.suggest(p)
+        self.assertLess((time.perf_counter() - start) / 5, 0.005)
