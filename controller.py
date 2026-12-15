@@ -21,9 +21,9 @@ A decision is a dict:
                               input (v1.6.9) shows only 2 rows: row 1 =
                               English digits as typed ("123"), row 2 =
                               Bangla digits ("১২৩", selected); no
-                              dictionary rows.  Plain digit keys keep
-                              typing digits then (phone numbers), Alt+1/2
-                              or Tab/click selects.
+                              dictionary rows.  Digit keys always type
+                              digits (v1.7.0: no number-key selection);
+                              arrows/Tab/click select, Enter sends.
     suggestion_highlight: int highlighted row index (starts at row 2,
                               the typed word).  Arrow Up/Down moves it
                               AND live-replaces the word in the text with
@@ -141,8 +141,7 @@ def _pass():
 
 class KeyboardController:
     def __init__(self, mode="bijoy_unicode", enabled_modes=None,
-                 suggester=None, suggestions_enabled=True,
-                 number_key_suggestions=True):
+                 suggester=None, suggestions_enabled=True):
         # enabled_modes=None means all five (library/test default);
         # the app passes main 3 + whichever optional modes are on.
         self.enabled_modes = tuple(
@@ -155,9 +154,6 @@ class KeyboardController:
         self.last_bangla = mode if mode in BANGLA_MODES else "bijoy_unicode"
         self.suggester = suggester
         self.suggestions_enabled = suggestions_enabled
-        # Kontho behaviour: while the popup is open, plain 1-5 picks
-        # that row.  Settings can turn it off to type digits normally.
-        self.number_key_suggestions = number_key_suggestions
         # Internal rows: [raw English keys, exact typed word,
         # dictionary word, ...] -- Bangla rows stay Unicode;
         # display_suggestions() encodes for ANSI mode.
@@ -277,8 +273,9 @@ class KeyboardController:
 
     def set_suggestion_highlight(self, index):
         """Move the highlight only (no text change).  True if changed.
-        Arrow keys / mouse hover use preview_suggestion() instead,
-        which also live-replaces the word in the text."""
+        Arrow keys use preview_suggestion() instead, which also
+        live-replaces the word in the text.  Mouse hover does
+        nothing (v1.7.0)."""
         if 0 <= index < len(self.current_suggestions) \
                 and index != self.suggestion_highlight:
             self.suggestion_highlight = index
@@ -331,8 +328,8 @@ class KeyboardController:
         return self._decision(True, jobs)
 
     def accept_suggestion(self, index=None):
-        """Accept row `index` (None = highlighted row; Tab,
-        1-5, Alt+1..5, click): word + trailing space.
+        """Accept row `index` (None = highlighted row; Tab or
+        click): word + trailing space.
         Returns a decision dict, or None."""
         if index is None:
             index = self.suggestion_highlight
@@ -390,21 +387,13 @@ class KeyboardController:
                 accepted = self.accept_suggestion()
                 if accepted is not None:
                     return accepted
-            digit = None
-            if ord("1") <= vk <= ord("9"):
-                digit = vk - ord("1")
-            elif 0x61 <= vk <= 0x69:            # numpad 1-9
-                digit = vk - 0x61
-            if digit is not None and digit < len(self.current_suggestions):
-                # Alt+1..5 always; plain 1-5 only when the settings
-                # toggle is on.  Digits past the rows type normally.
-                # Number popup: plain digits must keep typing the
-                # number (01712...), so only Alt+1/2 selects there.
-                if alt or (self.number_key_suggestions and not shift
-                           and not self._digit_popup):
-                    accepted = self.accept_suggestion(digit)
-                    if accepted is not None:
-                        return accepted
+            # No number-key selection (v1.7.0, Ehasan): digit keys
+            # never pick a row -- plain/numpad digits fall through
+            # and type normally below.  Alt+digit is swallowed as
+            # a no-op so it cannot reset the composition either.
+            if alt and (ord("0") <= vk <= ord("9")
+                        or 0x60 <= vk <= 0x69):
+                return self._decision(True, [])
             if vk == VK_ESCAPE and not alt:
                 # Esc closes and restores the exact typed word.
                 return self.dismiss_suggestions()

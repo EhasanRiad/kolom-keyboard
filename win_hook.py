@@ -117,6 +117,9 @@ class GUITHREADINFO(ctypes.Structure):
 user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD,
                                     ctypes.POINTER(GUITHREADINFO)]
 user32.GetGUIThreadInfo.restype = wintypes.BOOL
+user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT,
+                                         ctypes.c_void_p, wintypes.UINT]
+user32.SystemParametersInfoW.restype = wintypes.BOOL
 
 
 def caret_screen_pos():
@@ -139,9 +142,22 @@ def caret_screen_pos():
         point = wintypes.POINT(rect.left, rect.bottom)
         if not user32.ClientToScreen(info.hwndCaret, ctypes.byref(point)):
             return None
-        return point.x, point.y
+        top = point.y - max(rect.bottom - rect.top, 1)
+        return point.x, point.y, top
     except Exception:
         return None
+
+
+def work_area():
+    """(left, top, right, bottom) of the screen work area --
+    excludes the taskbar, so popups never clip under it."""
+    try:
+        rect = wintypes.RECT()
+        if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+            return rect.left, rect.top, rect.right, rect.bottom
+    except Exception:
+        pass
+    return None
 
 
 def _send_inputs(inputs):

@@ -90,7 +90,7 @@ SHORTCUT_ROWS = (
     ("Ctrl+Alt+V", "ভয়েস টাইপিং চালু/বন্ধ"),
     ("↑ / ↓", "সাজেশন বাছাই — লেখায় সরাসরি বসবে"),
     ("Enter", "মেসেজ সেন্ড (সাজেশন বসাবে না)"),
-    ("Tab / 1–5", "সাজেশন বেছে বসাও"),
+    ("Tab / ক্লিক", "সাজেশন বেছে বসাও"),
     ("Esc", "টাইপ করা শব্দে ফেরত / ভয়েস বাতিল"),
 )
 ANSI_FONT_NOTE = ("নোট: বিজয় (ANSI) মোডে লেখা SutonnyMJ এনকোডিংয়ে ওঠে। "
@@ -167,8 +167,7 @@ def load_settings():
     defaults = {"mode": "bijoy_unicode", "indicator": True,
                 "topbar": True, "topbar_x": None, "topbar_y": None,
                 "probhat_enabled": False, "phonetic_enabled": False,
-                "suggestions_enabled": True,
-                "suggestion_number_keys": True, "voice_enabled": True,
+                "suggestions_enabled": True, "voice_enabled": True,
                 "auto_update": True, "skipped_version": "",
                 "last_update_check": 0}
     try:
@@ -273,9 +272,7 @@ class KolomApp:
             enabled_modes=self._enabled_modes(),
             suggester=self.suggester,
             suggestions_enabled=self.settings.get(
-                "suggestions_enabled", True),
-            number_key_suggestions=self.settings.get(
-                "suggestion_number_keys", True))
+                "suggestions_enabled", True))
         self.events = queue.Queue()
         self.root = tk.Tk()
         self.root.withdraw()
@@ -305,6 +302,7 @@ class KolomApp:
         self._suggestion_size = (0, 0)
         self._suggestion_pos = None
         self._suggestion_painted = []
+        self._suggestion_packed_count = 0
         self._last_click = None
         self._update_win = None
         self._update_busy = False
@@ -1126,24 +1124,21 @@ class KolomApp:
                            height=self._SUGGESTION_ROW_H)
             row.pack(fill="x")
             row.pack_propagate(False)
-            num = tk.Label(row, text=f"{index + 1}.",
-                           font=("Consolas", 9, "bold"), fg=BAR_MUTED,
-                           bg=CARD, width=3, anchor="e")
-            num.pack(side="left", padx=(6, 2))
+            # No number labels (v1.7.0, Ehasan): just the word.
             label = tk.Label(row, text="", font=self._f(11), fg=INK,
-                             bg=CARD, anchor="w", padx=4)
+                             bg=CARD, anchor="w", padx=10)
             label.pack(side="left", fill="x", expand=True)
-            rows.append((row, num, label))
-            for widget in (row, num, label):
+            rows.append((row, label))
+            for widget in (row, label):
+                # Click selects+inserts; hover does NOTHING
+                # (v1.7.0: mouse over a row must not change text).
                 widget.bind("<Button-1>", (lambda i: lambda e:
                             self._accept_suggestion(i))(index))
-                widget.bind("<Enter>", (lambda i: lambda e:
-                            self._preview_suggestion(i))(index))
         divider = tk.Frame(card, bg=BORDER, height=1)
         divider.pack(fill="x", pady=(3, 0))
         footer = tk.Label(
             card,
-            text="↑↓ লেখা বদলাবে · Enter সেন্ড · Tab/1–5 বসান · Esc ফেরত",
+            text="↑↓ লেখা বদলাবে · Enter সেন্ড · Tab/ক্লিক বসান · Esc ফেরত",
             font=self._f(8), fg=MUTED, bg=CARD, anchor="w",
             padx=10, pady=3)
         footer.pack(fill="x")
@@ -1152,13 +1147,14 @@ class KolomApp:
         self._suggestion_shell = (canvas, card, wid)
         self._suggestion_footer = divider   # rows pack before this
         self._suggestion_painted = [None] * 5
+        self._suggestion_packed_count = 5   # all rows packed above
         self._make_no_activate(win)
         return win
 
     def _paint_suggestions(self, active, count, ansi):
         """Highlight update in place; rows whose paint state did
         not change are not reconfigured at all."""
-        for i, (row, num, label) in enumerate(self._suggestion_rows):
+        for i, (row, label) in enumerate(self._suggestion_rows):
             if i >= count:
                 continue
             state = (i == active, ansi)
@@ -1167,8 +1163,6 @@ class KolomApp:
             self._suggestion_painted[i] = state
             bg = SOFT if i == active else CARD
             row.configure(bg=bg)
-            num.configure(bg=bg,
-                          fg=GREEN if i == active else BAR_MUTED)
             # ANSI dictionary rows are SutonnyMJ-encoded; row 1 is
             # raw Latin keystrokes and must stay in the normal font
             # or SutonnyMJ would render it as Bangla glyphs.  The
@@ -1182,13 +1176,14 @@ class KolomApp:
                 else self._f(11, i == active))
 
     def _show_suggestions(self, words, highlight=0):
-        """5-row numbered popup (সাদা খাতা theme): row 1 raw
-        English keystrokes ("rfv" for পার, even in Unicode mode),
-        row 2 the exact typed word (highlighted first), rows 3-5
-        dictionary suggestions; pure digits show 2 rows ("123" /
-        "১২৩", v1.6.9).  Arrow/hover live-replaces the word in
-        the text; click accepts; the window never takes focus
-        (no-activate) and is reused, never recreated (v1.6.9)."""
+        """5-row popup, no number labels (সাদা খাতা theme):
+        row 1 raw English keystrokes ("rfv" for পার, even in
+        Unicode mode), row 2 the exact typed word (highlighted
+        first), rows 3-5 dictionary suggestions; pure digits
+        show 2 rows ("123" / "১২৩", v1.6.9).  Arrows live-replace
+        the word in the text; hover does nothing, click accepts
+        (v1.7.0); the window never takes focus (no-activate) and
+        is reused, never recreated (v1.6.9)."""
         words = list(words[:5])
         pill = self._suggestion_pill
         if not words:
@@ -1209,20 +1204,27 @@ class KolomApp:
             self._suggestion_state = None
             self._suggestion_size = (0, 0)
             self._suggestion_pos = None
-        prev_count = len(self._suggestion_state[0]) \
-            if self._suggestion_state else 0
         self._suggestion_state = state
-        # Update row labels in place; pack/unpack only when the
-        # row count changes (word 5 rows <-> number 2 rows).
-        for i, (row, _num, label) in enumerate(self._suggestion_rows):
-            if i < len(words):
-                if label.cget("text") != words[i]:
-                    label.configure(text=words[i])
-                if i >= prev_count:
-                    row.pack(fill="x", before=self._suggestion_footer)
-            elif i < prev_count:
+        # Row packing must track what is ACTUALLY packed, not the
+        # last shown state: hiding the popup clears the state but
+        # leaves rows packed.  v1.6.9 bug (Ehasan's video): word
+        # popup (5 rows) -> hide -> digit popup (2 rows) re-packed
+        # rows 1-2 AFTER stale dictionary rows 3-5 and never
+        # forgot them, so 1111 showed old তত... words on top with
+        # the digit rows clipped below.  On any count change,
+        # forget every row and pack exactly the needed ones in
+        # order.
+        if len(words) != self._suggestion_packed_count:
+            for row, _label in self._suggestion_rows:
                 row.pack_forget()
+            for i in range(len(words)):
+                self._suggestion_rows[i][0].pack(
+                    fill="x", before=self._suggestion_footer)
                 self._suggestion_painted[i] = None
+            self._suggestion_packed_count = len(words)
+        for i, (row, label) in enumerate(self._suggestion_rows):
+            if i < len(words) and label.cget("text") != words[i]:
+                label.configure(text=words[i])
         self._paint_suggestions(highlight, len(words), ansi)
         # Size: fixed width; height only from row count.  The
         # rounded shell is redrawn only when the size changes.
@@ -1245,20 +1247,28 @@ class KolomApp:
         # window when the target moved (or it was hidden/resized).
         screen_w = pill.winfo_screenwidth()
         screen_h = pill.winfo_screenheight()
+        # Work area excludes the taskbar; never clip under it.
+        work = (0, 0, screen_w, screen_h)
         pos = None
         try:
-            from win_hook import caret_screen_pos
+            from win_hook import caret_screen_pos, work_area
             pos = caret_screen_pos()
+            work = work_area() or work
         except Exception:
             pos = None
         if pos is None and self._last_click is not None \
                 and time.time() - self._last_click[2] < 180:
             # App exposes no caret (Chrome etc.): use where they last clicked.
-            pos = (self._last_click[0], self._last_click[1] + 14)
+            pos = (self._last_click[0], self._last_click[1] + 14,
+                   self._last_click[1] - 14)
         if pos is not None:
-            x, y = pos[0], pos[1] + 6
-            if y + height > screen_h - 8:      # no room below: flip above
-                y = pos[1] - height - 30
+            caret_x, caret_bottom = pos[0], pos[1]
+            caret_top = pos[2] if len(pos) > 2 else caret_bottom - 24
+            x, y = caret_x, caret_bottom + 6
+            if y + height > work[3] - 4:
+                # No room below: flip FULLY above the caret so
+                # every row stays visible (v1.7.0).
+                y = caret_top - height - 6
         elif self._topbar is not None and self._topbar.winfo_exists() \
                 and self._topbar.winfo_viewable():
             x = self._topbar.winfo_x()
@@ -1266,8 +1276,8 @@ class KolomApp:
         else:
             x = max(0, (screen_w - width) // 2)
             y = 64
-        x = max(0, min(x, screen_w - width - 4))
-        y = max(0, min(y, screen_h - height - 4))
+        x = max(work[0] + 4, min(x, work[2] - width - 4))
+        y = max(work[1] + 4, min(y, work[3] - height - 4))
         was_viewable = pill.winfo_viewable()
         if size_changed or not was_viewable:
             pill.geometry(f"{width}x{height}+{x}+{y}")
@@ -1280,20 +1290,6 @@ class KolomApp:
         if not was_viewable:
             pill.deiconify()
             pill.lift()
-
-    def _preview_suggestion(self, index):
-        # Hover = same live replace as arrow keys (v1.6.8).
-        if self._suggestion_state is None:
-            return
-        words, _highlight, ansi = self._suggestion_state
-        if not (0 <= index < len(words)):
-            return
-        decision = self.controller.preview_suggestion(index)
-        self._suggestion_state = (words, index, ansi)
-        self._paint_suggestions(index, len(words), ansi)
-        if decision is not None and decision.get("jobs") \
-                and self.hook is not None:
-            self.hook.enqueue(decision)
 
     def _accept_suggestion(self, index):
         decision = self.controller.accept_suggestion(index)
@@ -1778,8 +1774,6 @@ class KolomApp:
             value=self.settings.get("phonetic_enabled", False))
         suggestions_var = tk.BooleanVar(
             value=self.settings.get("suggestions_enabled", True))
-        number_keys_var = tk.BooleanVar(
-            value=self.settings.get("suggestion_number_keys", True))
         topbar_var = tk.BooleanVar(value=self.settings.get("topbar", True))
         win._topbar_var = topbar_var
         indicator_var = tk.BooleanVar(
@@ -1817,13 +1811,6 @@ class KolomApp:
                     self.hook.enqueue(decision)
                 self._show_suggestions([])
 
-        def toggle_number_keys():
-            self.settings["suggestion_number_keys"] = \
-                number_keys_var.get()
-            save_settings(self.settings)
-            self.controller.number_key_suggestions = \
-                number_keys_var.get()
-
         autoupd_var = tk.BooleanVar(
             value=self.settings.get("auto_update", True))
 
@@ -1842,10 +1829,6 @@ class KolomApp:
                              "৫ সারির তালিকা · ↑↓ লেখা বদলাবে, "
                              "Enter সেন্ড",
                              suggestions_var, toggle_suggestions),
-            self._switch_row(inner, "সংখ্যা কী দিয়ে সাজেশন",
-                             "পপআপ খোলা থাকলে 1–5 চাপলেই ওই শব্দ "
-                             "বসবে (বন্ধ থাকলে সংখ্যা টাইপ হবে)",
-                             number_keys_var, toggle_number_keys),
             self._switch_row(inner, "টপ বার",
                              "স্ক্রিনের উপরে ভাসমান মোড বার", topbar_var,
                              lambda: self._set_topbar_visible(
