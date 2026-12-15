@@ -1,0 +1,234 @@
+"""Windows global keyboard/mouse hook + synthesized input (ctypes).
+
+Windows-only module; imported lazily by app.py so the engine and
+controller stay importable (and testable) on Linux.
+
+Design notes:
+- WH_KEYBOARD_LL + WH_MOUSE_LL in one thread with a message loop.
+- Injected events (LLKHF_INJECTED) are ignored, so our own
+  synthesized output never feeds back into the engine.
+- All output goes through a worker queue executed in order; the
+  controller suppresses physical keys whose output is queued, so a
+  fast Space/Enter can never overtake the word being composed.
+- Text is sent with SendInput + KEYEVENTF_UNICODE (works in Word,
+  Chrome, Notepad...); backspaces and Enter/Tab as virtual keys.
+"""
+
+import ctypes
+import queue
+import threading
+from ctypes import wintypes
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+WH_KEYBOARD_LL = 13
+WH_MOUSE_LL = 14
+WM_KEYDOWN, WM_KEYUP = 0x0100, 0x0101
+WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0104, 0x0105
+WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN = 0x0201, 0x0204, 0x0207
+LLKHF_INJECTED = 0x10
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+VK_SHIFT, VK_CONTROL, VK_MENU, VK_CAPITAL = 0x10, 0x11, 0x12, 0x14
+VK_BACK = 0x08
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD),
+                ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class MOUSEHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("pt", wintypes.POINT), ("hwnd", wintypes.HWND),
+                ("wHitTestCode", wintypes.UINT),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("ki", KEYBDINPUT),
+                ("padding", ctypes.c_byte * 32)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
+
+
+HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int,
+                              wintypes.WPARAM, wintypes.LPARAM)
+
+user32.SetWindowsHookExW.restype = wintypes.HHOOK
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC,
+                                     wintypes.HINSTANCE, wintypes.DWORD]
+user32.CallNextHookEx.restype = ctypes.c_ssize_t
+user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int,
+                                  wintypes.WPARAM, wintypes.LPARAM]
+user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG),
+                               wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetKeyState.argtypes = [ctypes.c_int]
+
+
+def _send_inputs(inputs):
+    if not inputs:
+        return
+    arr = (INPUT * len(inputs))(*inputs)
+    user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+
+
+def _key_input(vk, scan, flags):
+    inp = INPUT()
+    inp.type = INPUT_KEYBOARD
+    inp.union.ki.wVk = vk
+    inp.union.ki.wScan = scan
+    inp.union.ki.dwFlags = flags
+    inp.union.ki.time = 0
+    inp.union.ki.dwExtraInfo = 0
+    return inp
+
+
+def send_text(text):
+    inputs = []
+    for ch in text:
+        code = ord(ch)
+        if code > 0xFFFF:  # surrogate pair
+            code -= 0x10000
+            units = [0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF)]
+        else:
+            units = [code]
+        for unit in units:
+            inputs.append(_key_input(0, unit, KEYEVENTF_UNICODE))
+            inputs.append(_key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+    _send_inputs(inputs)
+
+
+def send_backspaces(count):
+    inputs = []
+    for _ in range(count):
+        inputs.append(_key_input(VK_BACK, 0, 0))
+        inputs.append(_key_input(VK_BACK, 0, KEYEVENTF_KEYUP))
+    _send_inputs(inputs)
+
+
+def send_vk(vk):
+    _send_inputs([_key_input(vk, 0, 0), _key_input(vk, 0, KEYEVENTF_KEYUP)])
+
+
+class HookService:
+    """Owns the hook thread + output worker thread.
+
+    controller: KeyboardController
+    on_mode_change(mode): called (from hook thread) after a switch;
+        the app marshals it to the UI thread via its own queue.
+    """
+
+    def __init__(self, controller, on_mode_change):
+        self.controller = controller
+        self.on_mode_change = on_mode_change
+        self.jobs = queue.Queue()
+        self._suppressed_down = set()
+        self._thread_id = None
+        self._kb_hook = None
+        self._mouse_hook = None
+        # keep callback objects alive for the life of the hooks
+        self._kb_proc = HOOKPROC(self._kb_callback)
+        self._mouse_proc = HOOKPROC(self._mouse_callback)
+
+    # -- output worker ------------------------------------------------------
+    def _worker(self):
+        while True:
+            job = self.jobs.get()
+            if job is None:
+                return
+            kind, payload = job
+            try:
+                if kind == "text":
+                    send_text(payload)
+                elif kind == "backspace":
+                    send_backspaces(payload)
+                elif kind == "key":
+                    send_vk(payload)
+                elif kind == "sequence":
+                    for sub_kind, sub_payload in payload:
+                        if sub_kind == "text":
+                            send_text(sub_payload)
+                        elif sub_kind == "backspace":
+                            send_backspaces(sub_payload)
+                        elif sub_kind == "key":
+                            send_vk(sub_payload)
+            except Exception:
+                pass  # never let the worker die on a bad job
+
+    # -- hook callbacks -------------------------------------------------------
+    def _kb_callback(self, n_code, w_param, l_param):
+        if n_code >= 0:
+            info = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+            if not (info.flags & LLKHF_INJECTED):
+                vk = info.vkCode
+                if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                    shift = bool(user32.GetAsyncKeyState(VK_SHIFT) & 0x8000)
+                    ctrl = bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
+                    alt = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+                    caps = bool(user32.GetKeyState(VK_CAPITAL) & 0x0001)
+                    try:
+                        decision = self.controller.handle_key(
+                            vk, shift=shift, caps=caps, ctrl=ctrl, alt=alt)
+                    except Exception:
+                        decision = {"suppress": False, "jobs": [], "mode": None}
+                    for job in decision["jobs"]:
+                        self.jobs.put(job)
+                    if decision["mode"]:
+                        self.on_mode_change(decision["mode"])
+                    if decision["suppress"]:
+                        self._suppressed_down.add(vk)
+                        return 1
+                elif w_param in (WM_KEYUP, WM_SYSKEYUP):
+                    if vk in self._suppressed_down:
+                        self._suppressed_down.discard(vk)
+                        return 1
+        return user32.CallNextHookEx(self._kb_hook, n_code, w_param, l_param)
+
+    def _mouse_callback(self, n_code, w_param, l_param):
+        if n_code >= 0 and w_param in (WM_LBUTTONDOWN, WM_RBUTTONDOWN,
+                                       WM_MBUTTONDOWN):
+            # Clicking elsewhere commits whatever was being composed.
+            self.controller.reset_buffer()
+        return user32.CallNextHookEx(self._mouse_hook, n_code, w_param, l_param)
+
+    # -- lifecycle ------------------------------------------------------------
+    def start(self):
+        threading.Thread(target=self._worker, daemon=True,
+                         name="kolom-output").start()
+        threading.Thread(target=self._run, daemon=True,
+                         name="kolom-hook").start()
+
+    def _run(self):
+        self._thread_id = kernel32.GetCurrentThreadId()
+        module = kernel32.GetModuleHandleW(None)
+        self._kb_hook = user32.SetWindowsHookExW(
+            WH_KEYBOARD_LL, self._kb_proc, module, 0)
+        self._mouse_hook = user32.SetWindowsHookExW(
+            WH_MOUSE_LL, self._mouse_proc, module, 0)
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        if self._kb_hook:
+            user32.UnhookWindowsHookEx(self._kb_hook)
+        if self._mouse_hook:
+            user32.UnhookWindowsHookEx(self._mouse_hook)
+
+    def stop(self):
+        self.jobs.put(None)
+        if self._thread_id:
+            user32.PostThreadMessageW(self._thread_id, 0x0012, 0, 0)  # WM_QUIT

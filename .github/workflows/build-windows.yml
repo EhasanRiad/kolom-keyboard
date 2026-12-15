@@ -1,0 +1,82 @@
+name: Build Kolom Keyboard (Windows)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run engine tests
+        run: python -m unittest discover -s tests -v
+      - name: Install dependencies + PyInstaller
+        run: pip install pyinstaller -r requirements.txt
+      - name: Build KolomKeyboard.exe (onefile, windowed)
+        run: >
+          pyinstaller --onefile --windowed --name KolomKeyboard
+          --icon kolom.ico --add-data "kolom.ico;." main.py
+      - name: Build KolomKeyboard-Setup.exe installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          $version = python -c "from version import APP_VERSION; print(APP_VERSION)"
+          & $iscc "/DMyAppVersion=$version" kolom.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item dist-installer/KolomKeyboard-Setup.exe ./KolomKeyboard-Setup.exe -Force
+      # Publish straight to a GitHub Release. No artifact upload step
+      # (artifact storage quota must never block a release).
+      # Re-pushing the same version replaces the installer on that release.
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/")) {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            $version = python -c "from version import APP_VERSION; print(APP_VERSION)"
+            $tag = "v$version"
+          }
+          $notes = @"
+          ## কলম Keyboard $tag
+
+          **ডাউনলোড:** নিচের ``KolomKeyboard-Setup.exe`` ইনস্টল করুন।
+
+          এক অ্যাপেই ৫টি টাইপিং মোড:
+          - বিজয় (ইউনিকোড) — Ctrl+Alt+U
+          - বিজয় (ANSI / SutonnyMJ) — Ctrl+Alt+B
+          - প্রভাত (ইউনিকোড) — Ctrl+Alt+P
+          - ফোনেটিক (ইউনিকোড) — Ctrl+Alt+F
+          - ইংরেজি — Ctrl+Alt+E, আর F12 দিয়ে বাংলা ↔ ইংরেজি টগল
+
+          সঙ্গে লেআউট চার্ট, ইউনিকোড ↔ বিজয় কনভার্টার, ট্রে আইকন আর অটো-স্টার্ট।
+
+          নোট: বিজয় (ANSI) মোডে Word-এ বাংলা দেখতে PC-তে SutonnyMJ ফন্ট থাকতে হবে।
+          Windows SmartScreen সতর্কবার্তা দিলে: More info -> Run anyway (exe-টি সাইন করা নয়)।
+
+          ডেভেলপার: ইহসান রিয়াদ — https://facebook.com/EhasanRiad
+          "@
+          $notes | Out-File -Encoding utf8 release-notes.md
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag KolomKeyboard-Setup.exe --clobber
+          } else {
+            gh release create $tag KolomKeyboard-Setup.exe --title "কলম Keyboard $tag" --notes-file release-notes.md
+          }
