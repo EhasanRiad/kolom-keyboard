@@ -123,12 +123,14 @@ class AcceptFlowTest(unittest.TestCase):
         self.assertEqual(seen, ["আমার ", "আমার", "আমা", "আম", "আ",
                                 "◌্", ""])
 
-    def test_alt_number_accepts_nth(self):
+    def test_alt_number_does_not_select(self):
+        # v1.7.0: Alt+number selection removed entirely.
         ctl = self._controller()
         type_keys(ctl, "gfmf")
-        decision = ctl.handle_key(ord("3"), alt=True)   # row 3
-        self.assertEqual(decision["committed"], "আমার")
-        self.assertEqual(ctl.engine.emitted, "আমার ")
+        decision = ctl.handle_key(ord("3"), alt=True)
+        self.assertIsNone(decision["committed"])
+        self.assertTrue(decision["suppress"])    # swallowed no-op
+        self.assertEqual(ctl.engine.emitted, "আমা")   # unchanged
 
     def test_esc_dismisses_then_tab_is_normal(self):
         ctl = self._controller()
@@ -193,8 +195,9 @@ class AcceptFlowTest(unittest.TestCase):
 
 
 class KonthoStyleTest(unittest.TestCase):
-    """Numbered popup; v1.6.8: 5 rows, row 2 = exact typed word
-    highlighted, arrows live-replace the word in the text."""
+    """Popup; v1.6.8: 5 rows, row 2 = exact typed word
+    highlighted, arrows live-replace the word in the text.
+    v1.7.0: no number labels, no number-key selection."""
 
     def _controller(self, mode="bijoy_unicode", **kw):
         return KeyboardController(
@@ -258,31 +261,22 @@ class KonthoStyleTest(unittest.TestCase):
         self.assertEqual(ctl.engine.emitted, "আমা\n")    # sent/newline
         self.assertEqual(ctl.current_suggestions, [])
 
-    def test_number_key_selects_row(self):
+    def test_digit_key_types_not_selects(self):
+        # v1.7.0 (Ehasan): 1-5 while popup open types the digit,
+        # never picks a row.  No settings toggle any more.
+        for key, bangla in (("1", "১"), ("3", "৩"), ("5", "৫")):
+            ctl = self._controller()
+            type_keys(ctl, "rfv")                   # পার, popup open
+            self.assertTrue(ctl.current_suggestions)
+            decision = ctl.handle_key(ord(key))
+            self.assertIsNone(decision["committed"])
+            self.assertEqual(ctl.engine.emitted, "পার" + bangla)
+        # Numpad digits type too.
         ctl = self._controller()
-        type_keys(ctl, "rfv")                       # পার
-        decision = ctl.handle_key(ord("1"))         # English row
-        self.assertEqual(decision["committed"], "rfv")
-        self.assertEqual(ctl.engine.emitted, "rfv ")
-        ctl2 = self._controller()
-        d = type_keys(ctl2, "rfv")
-        row3 = d["suggestions"][2]
-        decision = ctl2.handle_key(ord("3"))
-        self.assertEqual(decision["committed"], row3)
-        self.assertEqual(ctl2.engine.emitted, row3 + " ")
-
-    def test_number_keys_off_digits_type_normally(self):
-        ctl = self._controller(number_key_suggestions=False)
-        type_keys(ctl, "gfmf")                      # আমা, popup open
-        self.assertTrue(ctl.current_suggestions)
-        decision = ctl.handle_key(ord("2"))
+        type_keys(ctl, "gfmf")
+        decision = ctl.handle_key(0x62)             # numpad 2
         self.assertIsNone(decision["committed"])
-        self.assertIn("২", ctl.engine.emitted)      # digit typed
-        # Alt+number still works with the toggle off (row 2 = exact)
-        ctl2 = self._controller(number_key_suggestions=False)
-        type_keys(ctl2, "gfmf")
-        decision = ctl2.handle_key(ord("2"), alt=True)
-        self.assertEqual(decision["committed"], "আমা")
+        self.assertIn("২", ctl.engine.emitted)
 
     def test_esc_dismisses_typing_reopens(self):
         ctl = self._controller()
@@ -302,7 +296,7 @@ class KonthoStyleTest(unittest.TestCase):
         d = ctl.handle_key(VK_RETURN)               # Enter still sends
         self.assertEqual(ctl.engine.emitted, "ঙঙ\n")
 
-    def test_hover_highlight_then_tab(self):
+    def test_highlight_move_then_tab(self):
         ctl = self._controller()
         type_keys(ctl, "gfmf")
         self.assertTrue(ctl.set_suggestion_highlight(2))
@@ -329,9 +323,12 @@ class RawKeyRowTest(unittest.TestCase):
                          ctl.display_suggestions())
 
     def test_accept_row1_inserts_english(self):
+        # Arrow up to the raw-keys row, Tab accepts (v1.7.0:
+        # number keys no longer select).
         ctl = self._controller()
         type_keys(ctl, "rfv")
-        decision = ctl.handle_key(ord("1"))         # raw-keys row
+        ctl.handle_key(VK_UP)                       # rfv in text
+        decision = ctl.handle_key(VK_TAB)
         self.assertEqual(decision["committed"], "rfv")
         self.assertEqual(ctl.engine.emitted, "rfv ")
 
@@ -548,17 +545,14 @@ class V168Test(unittest.TestCase):
         self.assertEqual(ctl.engine.emitted, "আমার ")
         self.assertEqual(d["committed"], "আমার")
 
-    def test_number_keys_1_to_5_only(self):
-        ctl = self._ctl()
-        d = type_keys(ctl, "gfmf")
-        row5 = d["suggestions"][4]
-        decision = ctl.handle_key(ord("5"))
-        self.assertEqual(decision["committed"], row5)
-        self.assertEqual(ctl.engine.emitted, row5 + " ")
-        ctl2 = self._ctl()
-        type_keys(ctl2, "gfmf")
-        ctl2.handle_key(ord("6"))                   # past rows: types
-        self.assertIn("৬", ctl2.engine.emitted)
+    def test_all_digit_keys_type_while_popup_open(self):
+        for key in "123456789":
+            ctl = self._ctl()
+            type_keys(ctl, "gfmf")                  # আমা, popup open
+            decision = ctl.handle_key(ord(key))
+            self.assertIsNone(decision["committed"], key)
+            self.assertTrue(ctl.engine.emitted.startswith("আমা"), key)
+            self.assertNotEqual(ctl.engine.emitted, "আমা", key)
 
     def test_typing_after_preview_continues_typed_word(self):
         ctl = self._ctl()
@@ -605,7 +599,7 @@ class V168Test(unittest.TestCase):
         ctl.handle_key(VK_UP)
         ctl.handle_key(VK_UP)                       # row 1 English
         self.assertEqual(ctl.engine.emitted, "rfv")
-        d = ctl.handle_key(ord("1"))                # accept English
+        d = ctl.handle_key(VK_TAB)                  # accept English
         self.assertEqual(ctl.engine.emitted, "rfv ")
 
     def test_preview_after_previous_word(self):
@@ -682,20 +676,22 @@ class V169NumberTest(unittest.TestCase):
         ctl2.handle_key(VK_RETURN)                   # Bangla sends
         self.assertEqual(ctl2.engine.emitted, "৪৫৬\n")
 
-    def test_tab_and_alt_number_select(self):
+    def test_tab_selects_alt_number_does_not(self):
         ctl = self._ctl()
         type_keys(ctl, "123")
         ctl.handle_key(VK_TAB)                       # highlighted row 2
         self.assertEqual(ctl.engine.emitted, "১২৩ ")
         ctl = self._ctl()
         type_keys(ctl, "123")
-        d = ctl.handle_key(ord("1"), alt=True)       # Alt+1 = English
+        ctl.handle_key(VK_UP)                        # English in text
+        ctl.handle_key(VK_TAB)                       # accept English
         self.assertEqual(ctl.engine.emitted, "123 ")
-        self.assertEqual(d["committed"], "123")
+        # Alt+1/2 no longer select (v1.7.0).
         ctl = self._ctl()
         type_keys(ctl, "123")
-        ctl.handle_key(ord("2"), alt=True)           # Alt+2 = Bangla
-        self.assertEqual(ctl.engine.emitted, "১২৩ ")
+        d = ctl.handle_key(ord("1"), alt=True)
+        self.assertIsNone(d["committed"])
+        self.assertEqual(ctl.engine.emitted, "১২৩")
 
     def test_esc_restores_bangla_digits(self):
         ctl = self._ctl()
@@ -723,7 +719,7 @@ class V169NumberTest(unittest.TestCase):
         self.assertEqual(ctl.engine.emitted, "123 ")
 
     def test_mixed_word_and_digits_keeps_word_popup(self):
-        ctl = self._ctl(number_key_suggestions=False)
+        ctl = self._ctl()
         d = type_keys(ctl, "rfv123")                 # পার১২৩
         self.assertEqual(ctl.engine.emitted, "পার১২৩")
         self.assertEqual(d["suggestions"][:2], ["rfv123", "পার১২৩"])
@@ -774,3 +770,123 @@ class V169SmoothPopupTest(unittest.TestCase):
         self.assertIn("range(5)", build)
         # The build helper is the only suggestion Toplevel site.
         self.assertEqual(src.count("_build_suggestion_pill()"), 1)
+
+
+class V170DigitPopupAfterWordTest(unittest.TestCase):
+    """Ehasan's v1.6.9 video: typing 1111 showed stale dictionary
+    rows (ততক্ষণ...) instead of 1. 1111 / 2. ১১১১.  Controller
+    rows were right; the reused Tk popup re-packed rows 1-2 after
+    stale rows 3-5 because hiding cleared state but not packing.
+    These tests pin the exact key sequence in every Bangla mode
+    plus the app.py packing invariant."""
+
+    def _ctl(self, mode="bijoy_unicode"):
+        return KeyboardController(
+            mode, enabled_modes=("english", "bijoy_unicode",
+                                 "bijoy_ansi", "probhat", "phonetic"),
+            suggester=SuggestionEngine(load_words()))
+
+    def test_1111_exact_key_events_each_mode(self):
+        for mode in ("bijoy_unicode", "bijoy_ansi",
+                     "probhat", "phonetic"):
+            ctl = self._ctl(mode)
+            for n in range(1, 5):
+                d = ctl.handle_key(ord("1"))   # real vk for '1'
+                self.assertEqual(
+                    d["suggestions"],
+                    ["1" * n, "১" * n], (mode, n))
+                self.assertEqual(d["suggestion_highlight"], 1)
+
+    def test_word_popup_then_digits(self):
+        # Word popup open -> space (hide) -> digits: 2 rows only.
+        ctl = self._ctl()
+        d = type_keys(ctl, "kk")               # তত -> ততক্ষণ...
+        self.assertGreater(len(d["suggestions"]), 2)
+        ctl.handle_key(VK_SPACE)
+        d = type_keys(ctl, "1111")
+        self.assertEqual(d["suggestions"], ["1111", "১১১১"])
+        # And back: space -> word -> 5-row popup again.
+        ctl.handle_key(VK_SPACE)
+        d = type_keys(ctl, "rfv")
+        self.assertEqual(d["suggestions"][:2], ["rfv", "পার"])
+
+    def test_app_popup_packing_invariant(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "app.py")
+        with open(path, encoding="utf-8") as fh:
+            src = fh.read()
+        show = src[src.index("    def _show_suggestions("):]
+        show = show[:show.index("\n    def ", 1)]
+        # Packing tracked separately from shown state; count
+        # change forgets ALL rows then packs in order.
+        self.assertIn("_suggestion_packed_count", show)
+        self.assertIn("row.pack_forget()", show)
+        self.assertNotIn("prev_count", show)
+        # Flip fully above caret top, clamp to work area.
+        self.assertIn("caret_top - height", show)
+        self.assertIn("work_area", show)
+
+
+class V170NoHoverNoNumbersTest(unittest.TestCase):
+    """Ehasan 2026-12-16 (v1.7.0): mouse hover over a suggestion
+    must not put it in the text; no 1./2./3. labels on rows;
+    pressing 1-5 must not select -- digits type normally.
+    Selection: arrows (live), Tab, click, Enter send, Esc."""
+
+    def _ctl(self, mode="bijoy_unicode"):
+        return KeyboardController(
+            mode, enabled_modes=MAIN_MODES,
+            suggester=SuggestionEngine(load_words()))
+
+    def _app_source(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "app.py")
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_hover_is_noop_in_app(self):
+        src = self._app_source()
+        # No hover-preview method, no <Enter> binding on rows.
+        self.assertNotIn("_preview_suggestion", src)
+        build = src[src.index("    def _build_suggestion_pill("):]
+        build = build[:build.index("\n    def ", 1)]
+        self.assertNotIn('"<Enter>"', build)
+        self.assertNotIn("preview_suggestion", build)
+        # Click still selects+inserts.
+        self.assertIn('"<Button-1>"', build)
+        self.assertIn("_accept_suggestion(i)", build)
+
+    def test_no_number_labels_on_rows(self):
+        src = self._app_source()
+        build = src[src.index("    def _build_suggestion_pill("):]
+        build = build[:build.index("\n    def ", 1)]
+        self.assertNotIn('f"{index + 1}."', build)
+        self.assertNotIn("num = tk.Label", build)
+        # Row text itself carries no "1." style prefix.
+        ctl = self._ctl()
+        d = type_keys(ctl, "rfv")
+        for row in d["suggestions"]:
+            self.assertFalse(
+                len(row) > 2 and row[0].isdigit() and row[1] == ".",
+                row)
+        ctl = self._ctl()
+        d = type_keys(ctl, "123")
+        self.assertEqual(d["suggestions"], ["123", "১২৩"])
+
+    def test_digit_while_word_popup_open_types_digit(self):
+        ctl = self._ctl()
+        type_keys(ctl, "gfmf")                      # আমা, popup open
+        self.assertTrue(ctl.current_suggestions)
+        d = ctl.handle_key(ord("2"))
+        self.assertIsNone(d["committed"])
+        self.assertEqual(ctl.engine.emitted, "আমা২")
+
+    def test_click_accept_still_works(self):
+        ctl = self._ctl()
+        type_keys(ctl, "gfmf")
+        d = ctl.accept_suggestion(2)                # click row 3
+        self.assertEqual(d["committed"], "আমার")
+        self.assertEqual(ctl.engine.emitted, "আমার ")
+
+    def test_no_number_key_setting_left(self):
+        src = self._app_source()
+        self.assertNotIn("suggestion_number_keys", src)
+        self.assertNotIn("সংখ্যা কী দিয়ে সাজেশন", src)
