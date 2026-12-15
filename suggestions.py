@@ -1,0 +1,168 @@
+"""Automatic Bengali word suggestions for Kolom Keyboard.
+
+Pure Python, no platform imports: the dictionary is a frequency-ordered
+word list (words_bn.txt, see its header for source/licence), prefix
+lookup is a bisect over a sorted copy, and words the user commits are
+learned into a small JSON file and ranked above the dictionary.
+"""
+
+import bisect
+import json
+import os
+import re
+import sys
+
+# য+় / ড+় / ঢ+় (two codepoints, as in many corpora) -> single codepoint
+# forms the keyboard itself produces, so prefix matching lines up.
+_NUKTA = {"\u09af\u09bc": "\u09df", "\u09a1\u09bc": "\u09dc", "\u09a2\u09bc": "\u09dd"}
+
+
+def normalize(word):
+    for decomposed, composed in _NUKTA.items():
+        word = word.replace(decomposed, composed)
+    return word
+
+
+def words_path():
+    """Locate words_bn.txt frozen (PyInstaller) or from source."""
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, "words_bn.txt"))
+    candidates.append(os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "words_bn.txt"))
+    candidates.append(os.path.join(os.getcwd(), "words_bn.txt"))
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return candidates[0]
+
+
+def load_words(path=None):
+    words = []
+    seen = set()
+    try:
+        with open(path or words_path(), encoding="utf-8") as fh:
+            for line in fh:
+                word = normalize(line.strip())
+                if not word or word.startswith("#") or word in seen:
+                    continue
+                seen.add(word)
+                words.append(word)
+    except OSError:
+        pass
+    return words
+
+
+def is_bengali_word(word):
+    """Learnable/suggestible: Bengali letters only, no digits."""
+    if len(word) < 3:
+        return False
+    return all("\u0980" <= ch <= "\u09ff" and not ("\u09e6" <= ch <= "\u09ef")
+               for ch in word)
+
+
+class UserWords:
+    """Committed-word counts persisted as JSON (corruption-tolerant)."""
+
+    def __init__(self, path=None, counts=None):
+        self.path = path
+        self.counts = dict(counts or {})
+
+    @classmethod
+    def load(cls, path):
+        counts = {}
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                counts = {normalize(str(k)): int(v)
+                          for k, v in data.items()
+                          if isinstance(v, (int, float)) and v > 0}
+        except Exception:
+            counts = {}
+        return cls(path, counts)
+
+    def learn(self, word):
+        word = normalize(word.strip())
+        if not is_bengali_word(word):
+            return False
+        self.counts[word] = self.counts.get(word, 0) + 1
+        self.save()
+        return True
+
+    def save(self):
+        if not self.path:
+            return
+        try:
+            folder = os.path.dirname(self.path)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.counts, fh, ensure_ascii=False)
+            os.replace(tmp, self.path)  # atomic-ish
+        except Exception:
+            pass
+
+
+class SuggestionEngine:
+    """Prefix suggestions: learned words first, then dictionary
+    frequency order, shorter word as tiebreak."""
+
+    def __init__(self, words, user_counts=None):
+        self.words = list(words)               # frequency order
+        self.rank = {w: i for i, w in enumerate(self.words)}
+        self.sorted_words = sorted(self.words)  # for bisect prefix scan
+        self.user_counts = user_counts if user_counts is not None else {}
+
+    def suggest(self, prefix, limit=4):
+        prefix = normalize(prefix)
+        if len(prefix) < 2:
+            return []
+        learned = [w for w in self.user_counts
+                   if w.startswith(prefix) and w != prefix]
+        learned.sort(key=lambda w: (-self.user_counts[w], len(w), w))
+        result = learned[:limit]
+        if len(result) >= limit:
+            return result
+        lo = bisect.bisect_left(self.sorted_words, prefix)
+        hi = bisect.bisect_left(self.sorted_words, prefix + "\uffff")
+        candidates = []
+        for word in self.sorted_words[lo:hi]:
+            if word != prefix and word not in self.user_counts:
+                candidates.append(word)
+            if len(candidates) > 600:  # plenty; frequency sort picks best
+                break
+        candidates.sort(key=lambda w: (self.rank[w], len(w)))
+        result.extend(candidates[:limit - len(result)])
+        return result
+
+
+_BOUNDARIES = " \n\t"
+_PUNCT = "।,.;:!?()[]{}\"'`~@#$%^&*+=<>|/\\-–—…"
+_SEGMENT_RE = re.compile(r"[^ \n\t" + re.escape(_PUNCT) + r"]*$")
+
+
+def current_segment(emitted, mode):
+    """(rendered_segment, unicode_prefix) for the word being typed.
+
+    rendered_segment is the tail of `emitted` that accepting a
+    suggestion would replace; unicode_prefix is what dictionary
+    matching runs on (ANSI decoded, provisional ◌ stripped)."""
+    if not emitted or emitted[-1] in _BOUNDARIES:
+        return "", ""
+    if mode == "bijoy_ansi":
+        segment = re.split(r"[ \n\t]", emitted)[-1]
+        from converter import bijoy_to_unicode
+        prefix = bijoy_to_unicode(segment)
+        prefix = _SEGMENT_RE.search(prefix).group(0)
+        return segment, normalize(prefix)
+    segment = _SEGMENT_RE.search(emitted).group(0)
+    prefix = segment
+    # A pending pre-kar/hasant shows as ◌ি / ◌ে / ◌্ at the cursor:
+    # that kar belongs to a consonant that has not arrived yet, so it
+    # is not part of the prefix yet (আ◌ি -> prefix আ, no suggestions).
+    prefix = re.sub(r"◌[ািীুূৃেৈোৌৗ্]?$", "", prefix)
+    prefix = prefix.replace("◌", "")
+    return segment, normalize(prefix)

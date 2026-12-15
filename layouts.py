@@ -12,7 +12,7 @@ Shift+backslash is "|".
 # ---------------------------------------------------------------------------
 # Bijoy layout (UniBijoy key positions), visual-order typing.
 # token -> (kind, unicode_value)
-#   kind: "cons"    consonant (incl. ড়/ঢ়/য়)
+#   kind: "cons"    consonant (incl. ড়/ঢ়/য়)
 #         "prekar"  ি / ে / ৈ  (typed BEFORE the cluster)
 #         "postkar" া / ী / ু / ূ / ৃ / ৗ (typed after the cluster)
 #         "vowel"   independent vowel with its own key (অ, ও)
@@ -26,7 +26,7 @@ Shift+backslash is "|".
 BIJOY_KEYS = {
     # top row
     "q": ("cons", "ঙ"), "Q": ("sign", "ং"),
-    "w": ("cons", "য"), "W": ("cons", "য়"),
+    "w": ("cons", "য"), "W": ("cons", "য়"),
     "e": ("cons", "ড"), "E": ("cons", "ঢ"),
     "r": ("cons", "প"), "R": ("cons", "ফ"),
     "t": ("cons", "ট"), "T": ("cons", "ঠ"),
@@ -34,7 +34,7 @@ BIJOY_KEYS = {
     "u": ("cons", "জ"), "U": ("cons", "ঝ"),
     "i": ("cons", "হ"), "I": ("cons", "ঞ"),
     "o": ("cons", "গ"), "O": ("cons", "ঘ"),
-    "p": ("cons", "ড়"), "P": ("cons", "ঢ়"),
+    "p": ("cons", "ড়"), "P": ("cons", "ঢ়"),
     # home row
     "a": ("postkar", "ৃ"), "A": ("reph", "র্"),
     "s": ("postkar", "ু"), "S": ("postkar", "ূ"),
@@ -81,7 +81,7 @@ PROBHAT_KEYS = {
     "-": "-", "_": "_", "=": "=", "+": "+",
     # Q row
     "q": "দ", "Q": "ধ", "w": "ূ", "W": "ঊ", "e": "ী", "E": "ঈ",
-    "r": "র", "R": "ড়", "t": "ট", "T": "ঠ", "y": "এ", "Y": "ঐ",
+    "r": "র", "R": "ড়", "t": "ট", "T": "ঠ", "y": "এ", "Y": "ঐ",
     "u": "ু", "U": "উ", "i": "ি", "I": "ই", "o": "ও", "O": "ঔ",
     "p": "প", "P": "ফ", "[": "ে", "{": "ৈ", "]": "ো", "}": "ৌ",
     # A row
@@ -90,7 +90,7 @@ PROBHAT_KEYS = {
     "j": "জ", "J": "ঝ", "k": "ক", "K": "খ", "l": "ল", "L": "ং",
     ";": ";", ":": ":", "'": "'", '"': '"',
     # Z row
-    "z": "য়", "Z": "য", "x": "শ", "X": "ঢ়", "c": "চ", "C": "ছ",
+    "z": "য়", "Z": "য", "x": "শ", "X": "ঢ়", "c": "চ", "C": "ছ",
     "v": "আ", "V": "ঋ", "b": "ব", "B": "ভ", "n": "ন", "N": "ণ",
     "m": "ম", "M": "ঙ", ",": ",", "<": "ৃ", ".": "।", ">": "ঁ",
     "/": "্", "?": "?", "\\": "\u200c", "|": "॥",

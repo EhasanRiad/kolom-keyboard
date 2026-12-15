@@ -66,7 +66,7 @@ class PhoneticTest(unittest.TestCase):
         cases = {
             "amar": "আমার", "ami": "আমি", "bangla": "বাংলা",
             "bondhu": "বন্ধু", "shikkha": "শিক্ষা", "dhorrmo": "ধর্ম",
-            "bidyaloy": "বিদ্যালয়", "bishwo": "বিশ্ব", "bhalO": "ভালো",
+            "bidyaloy": "বিদ্যালয়", "bishwo": "বিশ্ব", "bhalO": "ভালো",
             "onek": "অনেক", "kemon": "কেমন", "tumi": "তুমি",
             "bOI": "বৈ", "boi": "বই", "ek`i": "একই",
             "kok": "কক", "kk": "ক্ক", "kt": "ক্ত",
@@ -74,7 +74,7 @@ class PhoneticTest(unittest.TestCase):
             "banga": "বাঙ্গা", "angul": "আঙ্গুল", "onko": "অঙ্ক",
             "chobi": "ছবি", "cobi": "চবি", "Taka": "টাকা", "Dhaka": "ঢাকা",
             "gyan": "জ্ঞান", "biggan": "বিজ্ঞান", "podma": "পদ্মা",
-            "atma": "আত্মা", "jonmo": "জন্ম", "niyom": "নিয়ম",
+            "atma": "আত্মা", "jonmo": "জন্ম", "niyom": "নিয়ম",
             "du:kho": "দুঃখ", "ca^d": "চাঁদ", "$500": "৳৫০০",
             "okTOpas": "অক্টোপাস", "lokkhmI": "লক্ষ্মী", "onto": "অন্ত",
             "okkhor": "অক্ষর", "brahmoN": "ব্রাহ্মণ", "sombol": "সম্বল",
@@ -372,7 +372,7 @@ class ConverterTest(unittest.TestCase):
         from converter import unicode_to_bijoy, bijoy_to_unicode
         vectors = [
             ("আমার", "Avgvi"), ("আমি", "Avwg"), ("বাংলা", "evsjv"),
-            ("বাংলাদেশ", "evsjv‡`k"), ("কোথায়", "‡Kv_vq"),
+            ("বাংলাদেশ", "evsjv‡`k"), ("কোথায়", "‡Kv_vq"),
             ("কর্ম", "Kg©"), ("প্রথম", "cÖ_g"), ("কৃষক", "K„lK"),
             ("শিক্ষক", "wk¶K"), ("আমার সোনার বাংলা", "Avgvi ‡mvbvi evsjv"),
             ("বিশ্ব", "wek¦"), ("বন্ধু", "eÜy"), ("শিক্ষা", "wk¶v"),
@@ -386,11 +386,11 @@ class ConverterTest(unittest.TestCase):
         from converter import unicode_to_bijoy, bijoy_to_unicode
         texts = [
             "বাংলাদেশ একটি নদী মাতৃক দেশ।",
-            "আমার সোনার বাংলা, আমি তোমায় ভালোবাসি।",
-            "বিশ্ববিদ্যালয়", "স্বাস্থ্য", "প্রধানমন্ত্রী", "সরকার",
+            "আমার সোনার বাংলা, আমি তোমায় ভালোবাসি।",
+            "বিশ্ববিদ্যালয়", "স্বাস্থ্য", "প্রধানমন্ত্রী", "সরকার",
             "কর্মকর্তা", "নির্দেশ", "স্থিতি", "কিন্তু", "স্ত্রী",
             "ক্ষমা", "জ্ঞান", "অঙ্ক", "দুঃখ", "চাঁদ", "২০২৬",
-            "গুরুত্বপূর্ণ", "শ্রমিক", "ক্রম", "ত্রিভুজ", "বিদ্যালয়",
+            "গুরুত্বপূর্ণ", "শ্রমিক", "ক্রম", "ত্রিভুজ", "বিদ্যালয়",
         ]
         for text in texts:
             with self.subTest(text=text):

@@ -9,6 +9,8 @@ A decision is a dict:
     suppress: bool            swallow the physical key?
     jobs:     list of tuples  ("text", str) | ("backspace", n) | ("key", vk)
     mode:     str or None     new mode if a mode switch happened
+    suggestions: list[str]    word suggestions to show now (may be [])
+    committed:   str or None  Bangla word just committed (for learning)
 """
 
 from engine import CompositionEngine, MODES, BANGLA_MODES
@@ -69,6 +71,11 @@ _MODE_KEYS = {
 # mode switches.
 _BOUNDARY_VK = {VK_SPACE: " ", VK_RETURN: "\n", VK_TAB: "\t"}
 
+# Main 3 modes always visible; Probhat/Phonetic are opt-in from
+# settings (Ehasan's v1.3.0 direction).
+MAIN_MODES = ("english", "bijoy_unicode", "bijoy_ansi")
+OPTIONAL_MODES = ("probhat", "phonetic")
+
 
 def vk_to_token(vk, shift, caps):
     """Physical key -> character token, or None if not printable."""
@@ -87,74 +94,159 @@ def vk_to_token(vk, shift, caps):
 
 
 def _pass():
-    return {"suppress": False, "jobs": [], "mode": None}
+    return {"suppress": False, "jobs": [], "mode": None,
+            "suggestions": [], "committed": None}
 
 
 class KeyboardController:
-    def __init__(self, mode="bijoy_unicode"):
+    def __init__(self, mode="bijoy_unicode", enabled_modes=None,
+                 suggester=None, suggestions_enabled=True):
+        # enabled_modes=None means all five (library/test default);
+        # the app passes main 3 + whichever optional modes are on.
+        self.enabled_modes = tuple(
+            m for m in MODES
+            if enabled_modes is None or m in enabled_modes or m in MAIN_MODES)
+        if mode not in self.enabled_modes:
+            mode = "bijoy_unicode"
         self.engine = CompositionEngine(mode)
         self.mode = mode
         self.last_bangla = mode if mode in BANGLA_MODES else "bijoy_unicode"
+        self.suggester = suggester
+        self.suggestions_enabled = suggestions_enabled
+        self.current_suggestions = []
+        self._suggestions_dismissed = False
 
     # -- mode switching ---------------------------------------------------
     def set_mode(self, mode):
-        if mode not in MODES:
+        if mode not in MODES or mode not in self.enabled_modes:
             return None
         self.mode = mode
         if mode in BANGLA_MODES:
             self.last_bangla = mode
         self.engine.set_mode(mode)
+        self._clear_suggestions()
         return mode
 
+    def set_enabled_modes(self, enabled_modes):
+        """Apply the settings toggles.  Returns the new mode if the
+        active optional mode was just disabled (switches to Bijoy
+        Unicode immediately), else None."""
+        self.enabled_modes = tuple(
+            m for m in MODES if m in enabled_modes or m in MAIN_MODES)
+        if self.last_bangla not in self.enabled_modes:
+            self.last_bangla = "bijoy_unicode"
+        if self.mode not in self.enabled_modes:
+            return self.set_mode("bijoy_unicode")
+        return None
+
     def toggle(self):
+        target = self.last_bangla
+        if target not in self.enabled_modes:
+            target = "bijoy_unicode"
         return self.set_mode(
-            self.last_bangla if self.mode == "english" else "english")
+            target if self.mode == "english" else "english")
 
     def reset_buffer(self):
         self.engine.reset()
+        self._clear_suggestions()
+
+    # -- word suggestions ---------------------------------------------------
+    def _clear_suggestions(self):
+        self.current_suggestions = []
+        self._suggestions_dismissed = False
+
+    def _update_suggestions(self):
+        if (not self.suggestions_enabled or self.suggester is None
+                or self.mode == "english" or self._suggestions_dismissed):
+            self.current_suggestions = []
+            return self.current_suggestions
+        _segment, prefix = self.engine.current_word()
+        self.current_suggestions = self.suggester.suggest(prefix)
+        return self.current_suggestions
+
+    def accept_suggestion(self, index=0):
+        """Accept suggestion `index` (Tab / Alt+1..4 / click).
+        Returns a decision dict, or None if nothing to accept."""
+        if not (0 <= index < len(self.current_suggestions)):
+            return None
+        word = self.current_suggestions[index]
+        diff = self.engine.accept_word(word)
+        self._clear_suggestions()
+        if diff is None:
+            return None
+        return {"suppress": True, "jobs": [_diff_job(diff)], "mode": None,
+                "suggestions": [], "committed": word}
+
+    def _decision(self, suppress, jobs, mode=None, committed=None):
+        return {"suppress": suppress, "jobs": jobs, "mode": mode,
+                "suggestions": list(self.current_suggestions),
+                "committed": committed}
 
     # -- main entry ---------------------------------------------------------
     def handle_key(self, vk, shift=False, caps=False, ctrl=False, alt=False):
-        # Mode switches work in every mode.
+        # Mode switches work in every mode (disabled optional modes: no-op).
         if vk == VK_F12 and not ctrl and not alt:
-            return {"suppress": True, "jobs": [], "mode": self.toggle()}
+            return self._decision(True, [], mode=self.toggle())
         if ctrl and alt and vk in _MODE_KEYS:
-            return {"suppress": True, "jobs": [],
-                    "mode": self.set_mode(_MODE_KEYS[vk])}
+            return self._decision(True, [],
+                                  mode=self.set_mode(_MODE_KEYS[vk]))
 
         if self.mode == "english":
             return _pass()
 
+        # Suggestion accept/dismiss keys, only while suggestions show.
+        if self.current_suggestions and not ctrl:
+            if vk == VK_TAB and not alt and not shift:
+                accepted = self.accept_suggestion(0)
+                if accepted is not None:
+                    return accepted
+            if alt and ord("1") <= vk <= ord("4"):
+                accepted = self.accept_suggestion(vk - ord("1"))
+                if accepted is not None:
+                    return accepted
+            if vk == VK_ESCAPE and not alt:
+                self.current_suggestions = []
+                self._suggestions_dismissed = True
+                return self._decision(True, [])
+
         # Any other Ctrl/Alt combo (copy, paste, menus...) passes through.
         if ctrl or alt:
-            self.engine.reset()
+            self.reset_buffer()
             return _pass()
 
         if vk in _RESET_KEYS:
-            self.engine.reset()
+            self.reset_buffer()
             return _pass()
 
         if vk == VK_BACK:
             diff = self.engine.backspace()
             if diff is None:
+                self._clear_suggestions()
                 return _pass()
-            return {"suppress": True, "jobs": [_diff_job(diff)], "mode": None}
+            self._update_suggestions()
+            return self._decision(True, [_diff_job(diff)])
 
         if vk in _BOUNDARY_VK:
             if not self.engine.active:
                 return _pass()
+            # Word being committed (for learning) before the boundary.
+            _segment, word = self.engine.current_word()
+            committed = word if vk in (VK_SPACE, VK_RETURN) and word else None
             # Feeding the boundary commits the word in final form
             # (provisional ◌ is rewritten away) and keeps it in
             # history so Backspace deletes in visual order.
             diff = self.engine.feed(_BOUNDARY_VK[vk])
-            return {"suppress": True, "jobs": [_diff_job(diff)], "mode": None}
+            self._clear_suggestions()
+            return self._decision(True, [_diff_job(diff)],
+                                  committed=committed)
 
         token = vk_to_token(vk, shift, caps)
         if token is None:
             return _pass()
 
         diff = self.engine.feed(token)
-        return {"suppress": True, "jobs": [_diff_job(diff)], "mode": None}
+        self._update_suggestions()
+        return self._decision(True, [_diff_job(diff)])
 
 
 def _diff_job(diff):

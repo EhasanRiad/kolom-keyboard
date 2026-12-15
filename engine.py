@@ -9,14 +9,15 @@ Modes: "english", "bijoy_unicode", "bijoy_ansi", "probhat", "phonetic"
 """
 
 from layouts import BIJOY_KEYS, BIJOY_G_VOWEL, BENGALI_DIGITS, PROBHAT_KEYS
+from suggestions import current_segment, normalize
 
 MODES = ("english", "bijoy_unicode", "bijoy_ansi", "probhat", "phonetic")
 BANGLA_MODES = MODES[1:]
 
 MODE_LABELS_BN = {
     "english": "ইংরেজি",
-    "bijoy_unicode": "বিজয় (ইউনিকোড)",
-    "bijoy_ansi": "বিজয় (ANSI)",
+    "bijoy_unicode": "বিজয় (ইউনিকোড)",
+    "bijoy_ansi": "বিজয় (ANSI)",
     "probhat": "প্রভাত (ইউনিকোড)",
     "phonetic": "ফোনেটিক (ইউনিকোড)",
 }
@@ -250,12 +251,12 @@ _PH_CONS = [
     ("kh", "খ"), ("gh", "ঘ"), ("ch", "ছ"), ("jh", "ঝ"),
     ("Th", "ঠ"), ("Dh", "ঢ"), ("th", "থ"), ("dh", "ধ"),
     ("ph", "ফ"), ("bh", "ভ"), ("sh", "শ"), ("Sh", "ষ"),
-    ("Ng", "ঙ"), ("NG", "ঞ"), ("Rh", "ঢ়"),
+    ("Ng", "ঙ"), ("NG", "ঞ"), ("Rh", "ঢ়"),
     ("k", "ক"), ("q", "ক"), ("g", "গ"), ("c", "চ"), ("j", "জ"),
     ("T", "ট"), ("D", "ড"), ("N", "ণ"), ("t", "ত"), ("d", "দ"),
     ("n", "ন"), ("p", "প"), ("f", "ফ"), ("b", "ব"), ("v", "ভ"),
     ("m", "ম"), ("z", "য"), ("r", "র"), ("l", "ল"),
-    ("S", "শ"), ("s", "স"), ("h", "হ"), ("R", "ড়"),
+    ("S", "শ"), ("s", "স"), ("h", "হ"), ("R", "ড়"),
 ]
 _PH_CONS_MAP = dict(_PH_CONS)
 
@@ -442,16 +443,16 @@ def render_phonetic(tokens):
                 last_cons = "য"
                 state = "cons"
             elif state == "vowel":
-                out.append("য়")
-                last_cons = "য়"
-                state = "cons"   # য় takes kar / inherent vowel like a consonant
+                out.append("য়")
+                last_cons = "য়"
+                state = "cons"   # য় takes kar / inherent vowel like a consonant
             elif rest[0] == "Y":
-                out.append("য়")
-                last_cons = "য়"
+                out.append("য়")
+                last_cons = "য়"
                 state = "cons"
             else:
-                out.append("ইয়")
-                last_cons = "য়"
+                out.append("ইয়")
+                last_cons = "য়"
                 state = "cons"
             i += 1
             continue
@@ -467,7 +468,7 @@ def render_phonetic(tokens):
                 last_cons = "ব"
                 state = "cons"
             elif state == "start" and len(rest) > 1 and _starts_vowel(rest[1:]):
-                out.append("ওয়")
+                out.append("ওয়")
                 state = "vowel"
             else:
                 out.append("ও")
@@ -496,7 +497,7 @@ def render_phonetic(tokens):
                     state = "vowel"
                 elif state == "vowel":
                     if pat == "a":
-                        out.append("য়া")
+                        out.append("য়া")
                     elif pat == "o":
                         out.append("ও")
                     else:
@@ -564,6 +565,110 @@ def render(tokens, mode, provisional=True):
         return render_phonetic(tokens)
     return "".join(tokens)
 
+
+
+# ---------------------------------------------------------------------------
+# Reverse tokenizers: accepted suggestion word -> session tokens, so
+# Backspace after accepting still deletes in typed/visual order.
+# ---------------------------------------------------------------------------
+_BIJOY_CONS_TOKEN = {}
+_BIJOY_POSTKAR_TOKEN = {}
+_BIJOY_PREKAR_TOKEN = {}
+_BIJOY_SIGN_TOKEN = {}
+for _tok, (_kind, _val) in BIJOY_KEYS.items():
+    if _kind == "cons":
+        _BIJOY_CONS_TOKEN.setdefault(_val, _tok)
+    elif _kind == "postkar":
+        _BIJOY_POSTKAR_TOKEN.setdefault(_val, _tok)
+    elif _kind == "prekar":
+        _BIJOY_PREKAR_TOKEN.setdefault(_val, _tok)
+    elif _kind == "sign":
+        _BIJOY_SIGN_TOKEN.setdefault(_val, _tok)
+_BIJOY_VOWEL_TOKENS = {
+    "অ": ["F"], "আ": ["g", "f"], "ই": ["g", "d"], "ঈ": ["g", "D"],
+    "উ": ["g", "s"], "ঊ": ["g", "S"], "ঋ": ["g", "a"], "এ": ["g", "c"],
+    "ঐ": ["g", "C"], "ও": ["x"], "ঔ": ["g", "X"],
+}
+_HASANT = "্"
+_REPH = "র্"
+
+
+def bijoy_tokens_for(word):
+    """Unicode word -> Bijoy visual-order keystroke tokens, or None
+    if some character has no Bijoy key (caller falls back)."""
+    word = normalize(word)
+    tokens = []
+    i, n = 0, len(word)
+    while i < n:
+        ch = word[i]
+        if ch in _BIJOY_VOWEL_TOKENS:
+            tokens.extend(_BIJOY_VOWEL_TOKENS[ch])
+            i += 1
+            continue
+        if ch in _BIJOY_SIGN_TOKEN:
+            tokens.append(_BIJOY_SIGN_TOKEN[ch])
+            i += 1
+            continue
+        if ch not in _BIJOY_CONS_TOKEN:
+            return None
+        # One syllable: [reph] consonant (hasant consonant)* [kar]
+        reph = False
+        if word.startswith(_REPH, i) and i + 2 < n \
+                and word[i + 2] in _BIJOY_CONS_TOKEN:
+            reph = True
+            i += 2
+            ch = word[i]
+        cluster = [ch]
+        i += 1
+        while i + 1 < n and word[i] == _HASANT \
+                and word[i + 1] in _BIJOY_CONS_TOKEN:
+            cluster.append(word[i + 1])
+            i += 2
+        kar = word[i] if i < n and (word[i] in _BIJOY_PREKAR_TOKEN
+                                    or word[i] in _BIJOY_POSTKAR_TOKEN
+                                    or word[i] in ("ো", "ৌ")) else None
+        if kar:
+            i += 1
+        if kar in ("ো", "ৌ"):
+            # ো = ে + cluster + া ; ৌ = ে + cluster + ৗ
+            tokens.append("c")
+            tokens.extend(_cluster_tokens(cluster))
+            tokens.append("f" if kar == "ো" else "X")
+        elif kar in _BIJOY_PREKAR_TOKEN:
+            tokens.append(_BIJOY_PREKAR_TOKEN[kar])
+            tokens.extend(_cluster_tokens(cluster))
+        else:
+            tokens.extend(_cluster_tokens(cluster))
+            if kar:
+                tokens.append(_BIJOY_POSTKAR_TOKEN[kar])
+        if reph:
+            tokens.append("A")  # reph typed after its cluster, Bijoy-style
+    return tokens
+
+
+def _cluster_tokens(cluster):
+    """Consonants joined by g; র/য after hasant use র-ফলা/য-ফলা keys."""
+    tokens = [_BIJOY_CONS_TOKEN[cluster[0]]]
+    for cons in cluster[1:]:
+        if cons == "র":
+            tokens.append("z")
+        elif cons == "য":
+            tokens.append("Z")
+        else:
+            tokens.append("g")
+            tokens.append(_BIJOY_CONS_TOKEN[cons])
+    return tokens
+
+
+def tokens_for_word(word, mode):
+    """Session tokens rendering exactly `word` in `mode` (verified by
+    the caller); identity codepoint tokens are the safe fallback for
+    Probhat/Phonetic, whose renderers pass Bengali text through."""
+    if mode in ("bijoy_unicode", "bijoy_ansi"):
+        tokens = bijoy_tokens_for(word)
+        if tokens is not None:
+            return tokens
+    return list(word)
 
 BOUNDARY_TOKENS = (" ", "\n", "\t")
 
@@ -663,4 +768,50 @@ class CompositionEngine:
         new = render_session(self.tokens, self.mode) if self.tokens else ""
         diff = compute_diff(self.emitted, new)
         self.emitted = new
+        return diff
+
+    def current_word(self):
+        """(rendered_segment, unicode_prefix) of the word being typed."""
+        return current_segment(self.emitted, self.mode)
+
+    def accept_word(self, unicode_word):
+        """Replace the current word with an accepted suggestion plus a
+        trailing space; return (backspaces, insert) or None.
+
+        Session tokens are rebuilt (previous words kept, accepted word
+        re-tokenized in typed/visual order) so Backspace afterwards
+        deletes space -> word in the same order as typed text.  If the
+        rebuilt tokens would not render exactly what is on screen,
+        history is dropped instead of risking corruption."""
+        segment, _prefix = self.current_word()
+        if not segment:
+            return None
+        if self.mode == "bijoy_ansi":
+            from converter import unicode_to_bijoy
+            rendered = unicode_to_bijoy(unicode_word)
+        else:
+            rendered = unicode_word
+        old = self.emitted
+        new = old[:len(old) - len(segment)] + rendered + " "
+        # Tokens before the current word chunk (boundaries included).
+        cut = len(self.tokens)
+        while cut > 0 and self.tokens[cut - 1] not in BOUNDARY_TOKENS:
+            cut -= 1
+        # Leading punctuation tokens of the chunk stay (e.g. "(আমা"):
+        # shrink the replaced token span until its rendering is the
+        # segment being replaced.
+        start = cut
+        while start < len(self.tokens):
+            tail = render_session(self.tokens[start:], self.mode)
+            if tail == segment:
+                break
+            start += 1
+        new_tokens = (self.tokens[:start]
+                      + tokens_for_word(unicode_word, self.mode) + [" "])
+        diff = compute_diff(old, new)
+        if render_session(new_tokens, self.mode) == new:
+            self.tokens = new_tokens
+            self.emitted = new
+        else:
+            self.reset()  # screen text is right; stop tracking here
         return diff

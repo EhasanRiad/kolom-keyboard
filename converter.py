@@ -4,7 +4,7 @@ Own implementation. The mapping tables are encoding facts (which
 legacy glyph slot holds which Bangla letter), cross-checked against
 public conversion charts and known vectors:
     আমার=Avgvi  আমি=Avwg  বাংলা=evsjv  বাংলাদেশ=evsjv‡`k
-    কোথায়=‡Kv_vq  কর্ম=Kg©  প্রথম=cÖ_g  কৃষক=K„lK  শিক্ষক=wk¶K
+    কোথায়=‡Kv_vq  কর্ম=Kg©  প্রথম=cÖ_g  কৃষক=K„lK  শিক্ষক=wk¶K
 
 Bijoy ANSI stores glyphs in visual order: pre-kars (ি ে ৈ) before
 the cluster, ো/ৌ split around it, reph (©) after the cluster it
@@ -97,7 +97,7 @@ def _normalize(text):
 
 
 def _compose_nukta(text):
-    """ড+় / ঢ+় / য+় -> single code points ড়/ঢ়/য় for parsing.
+    """ড+় / ঢ+় / য+় -> single code points ড়/ঢ়/য় for parsing.
     (These are Unicode composition exclusions, so NFC leaves them
     decomposed; explicit escapes are used because the composed and
     decomposed spellings look identical in source.)"""
@@ -414,4 +414,4 @@ def bijoy_to_unicode(text):
         out += pending_prekar
     if join_next and segs and segs[-1][1] == "cluster":
         out += "্"
-    return _normalize(out)
+    return _compose_nukta(_normalize(out))

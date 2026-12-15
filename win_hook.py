@@ -95,6 +95,53 @@ kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 kernel32.GetCurrentThreadId.argtypes = []
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                            ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.ClientToScreen.argtypes = [wintypes.HWND,
+                                  ctypes.POINTER(wintypes.POINT)]
+user32.ClientToScreen.restype = wintypes.BOOL
+
+
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("hwndActive", wintypes.HWND), ("hwndFocus", wintypes.HWND),
+                ("hwndCapture", wintypes.HWND),
+                ("hwndMenuOwner", wintypes.HWND),
+                ("hwndMoveSize", wintypes.HWND),
+                ("hwndCaret", wintypes.HWND), ("rcCaret", wintypes.RECT)]
+
+
+user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD,
+                                    ctypes.POINTER(GUITHREADINFO)]
+user32.GetGUIThreadInfo.restype = wintypes.BOOL
+
+
+def caret_screen_pos():
+    """(x, y) just below the text caret in the foreground app, or
+    None when the app exposes no caret (some Chrome fields)."""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        thread_id = user32.GetWindowThreadProcessId(hwnd, None)
+        info = GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(GUITHREADINFO)
+        if not user32.GetGUIThreadInfo(thread_id, ctypes.byref(info)):
+            return None
+        if not info.hwndCaret:
+            return None
+        rect = info.rcCaret
+        if rect.right - rect.left <= 0 and rect.bottom - rect.top <= 0:
+            return None
+        point = wintypes.POINT(rect.left, rect.bottom)
+        if not user32.ClientToScreen(info.hwndCaret, ctypes.byref(point)):
+            return None
+        return point.x, point.y
+    except Exception:
+        return None
 
 
 def _send_inputs(inputs):
@@ -150,10 +197,17 @@ class HookService:
         the app marshals it to the UI thread via its own queue.
     """
 
-    def __init__(self, controller, on_mode_change, on_error=None):
+    def __init__(self, controller, on_mode_change, on_error=None,
+                 on_suggestions=None, on_commit=None, on_mouse_click=None):
         self.controller = controller
         self.on_mode_change = on_mode_change
         self.on_error = on_error
+        self.on_suggestions = on_suggestions
+        self.on_commit = on_commit
+        self.on_mouse_click = on_mouse_click
+        # App sets this: callable() -> (x1, y1, x2, y2) | None.
+        # Clicks inside (suggestion pill) must not reset composition.
+        self.suggestion_bounds = None
         self.hook_ok = None  # None = not tried yet, True/False after start
         self.jobs = queue.Queue()
         self._suppressed_down = set()
@@ -204,9 +258,15 @@ class HookService:
                         decision = self.controller.handle_key(
                             vk, shift=shift, caps=caps, ctrl=ctrl, alt=alt)
                     except Exception:
-                        decision = {"suppress": False, "jobs": [], "mode": None}
+                        decision = {"suppress": False, "jobs": [],
+                                    "mode": None, "suggestions": [],
+                                    "committed": None}
                     for job in decision["jobs"]:
                         self.jobs.put(job)
+                    if decision.get("committed") and self.on_commit:
+                        self.on_commit(decision["committed"])
+                    if self.on_suggestions is not None:
+                        self.on_suggestions(decision.get("suggestions") or [])
                     if decision["mode"]:
                         self.on_mode_change(decision["mode"])
                     if decision["suppress"]:
@@ -221,9 +281,31 @@ class HookService:
     def _mouse_callback(self, n_code, w_param, l_param):
         if n_code >= 0 and w_param in (WM_LBUTTONDOWN, WM_RBUTTONDOWN,
                                        WM_MBUTTONDOWN):
-            # Clicking elsewhere commits whatever was being composed.
-            self.controller.reset_buffer()
+            info = ctypes.cast(
+                l_param, ctypes.POINTER(MOUSEHOOKSTRUCT)).contents
+            x, y = info.pt.x, info.pt.y
+            bounds = None
+            if self.suggestion_bounds is not None:
+                try:
+                    bounds = self.suggestion_bounds()
+                except Exception:
+                    bounds = None
+            inside_pill = (bounds is not None
+                           and bounds[0] <= x <= bounds[2]
+                           and bounds[1] <= y <= bounds[3])
+            if not inside_pill:
+                # Clicking elsewhere commits whatever was being composed.
+                self.controller.reset_buffer()
+                if self.on_suggestions is not None:
+                    self.on_suggestions([])
+            if self.on_mouse_click is not None:
+                self.on_mouse_click(x, y)
         return user32.CallNextHookEx(self._mouse_hook, n_code, w_param, l_param)
+
+    def enqueue(self, decision):
+        """Queue output jobs from outside the hook (suggestion click)."""
+        for job in decision.get("jobs", []):
+            self.jobs.put(job)
 
     # -- lifecycle ------------------------------------------------------------
     def start(self):

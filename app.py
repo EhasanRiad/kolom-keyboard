@@ -1,7 +1,12 @@
 """Kolom Keyboard -- Windows tray app (Tkinter UI + pystray tray).
 
+Design B "সাদা খাতা" (v1.3.0, chosen by Ehasan from demos): warm
+paper-white, white cards, deep green primary, red dot accent.
+Top bar has a mode dropdown (main 3 modes; Probhat/Phonetic opt-in
+from settings) and a floating word-suggestion pill while typing.
+
 Threads:
-  main thread   Tkinter (hidden root, indicator pill, windows)
+  main thread   Tkinter (hidden root, top bar, indicator, windows)
   hook thread   WH_KEYBOARD_LL / WH_MOUSE_LL (win_hook.HookService)
   worker thread synthesized output queue
   tray thread   pystray icon + Bengali menu
@@ -18,14 +23,39 @@ import webbrowser
 from version import (APP_NAME, APP_NAME_BN, APP_VERSION, DEVELOPER_NAME,
                      DEVELOPER_URL)
 from engine import MODES, MODE_LABELS_BN, MODE_LETTERS
-from controller import KeyboardController
+from controller import KeyboardController, MAIN_MODES, OPTIONAL_MODES
+from suggestions import SuggestionEngine, UserWords, load_words
+
+# ---------------------------------------------------------------------------
+# Design tokens -- Design B "সাদা খাতা": warm paper, deep green, red dot
+# ---------------------------------------------------------------------------
+INK = "#1F2A24"          # ink text
+GREEN = "#046A4A"        # primary deep green
+GREEN_DARK = "#065F46"
+RED = "#DC2626"          # accent dot
+INDIGO = GREEN_DARK      # legacy aliases kept for shared helpers
+VIOLET = GREEN
+ACCENT = GREEN
+BG = "#F7F3EA"           # warm paper-white
+CARD = "#FFFFFF"
+BORDER = "#E7DFCE"       # warm soft border
+MUTED = "#7A7568"
+SOFT = "#E6F2EC"         # soft green fill
+SOFT_HOVER = "#D8EBDF"
+BAR_BG = "#FFFFFF"       # white top-bar pill
+BAR_BORDER = "#E7DFCE"
+BAR_MUTED = "#6B7268"
+BAR_HOVER = "#F1EAD9"    # paper hover
+AMBER_BG = "#FFFBEB"
+AMBER_BORDER = "#FDE68A"
+AMBER_TEXT = "#92400E"
 
 MODE_COLORS = {
-    "english": (107, 114, 128),     # gray
-    "bijoy_unicode": (63, 58, 183),  # indigo
-    "bijoy_ansi": (194, 65, 12),     # burnt orange
+    "english": (148, 163, 184),      # gray dot
+    "bijoy_unicode": (4, 106, 74),   # deep green
+    "bijoy_ansi": (234, 88, 12),     # orange dot
     "probhat": (13, 148, 136),       # teal
-    "phonetic": (22, 163, 74),       # green
+    "phonetic": (101, 163, 13),      # lime green
 }
 TOPBAR_LABELS = {
     "english": "ইংরেজি",
@@ -34,15 +64,44 @@ TOPBAR_LABELS = {
     "probhat": "প্রভাত",
     "phonetic": "ফোনেটিক",
 }
-SHORTCUTS_TEXT = (
-    "F12 — ইংরেজি ↔ বাংলা টগল\n"
-    "Ctrl+Alt+E — ইংরেজি        Ctrl+Alt+U — বিজয় (ইউনিকোড)\n"
-    "Ctrl+Alt+B — বিজয় (ANSI)   Ctrl+Alt+P — প্রভাত\n"
-    "Ctrl+Alt+F — ফোনেটিক       Ctrl+Alt+1..5 — একই ক্রমে মোড"
+MODE_SHORTCUTS = {
+    "english": "Ctrl+Alt+E",
+    "bijoy_unicode": "Ctrl+Alt+U",
+    "bijoy_ansi": "Ctrl+Alt+B",
+    "probhat": "Ctrl+Alt+P",
+    "phonetic": "Ctrl+Alt+F",
+}
+MODE_DESCS = {
+    "english": "সাধারণ ইংরেজি টাইপিং",
+    "bijoy_unicode": "বিজয় লেআউট · ইউনিকোড আউটপুট",
+    "bijoy_ansi": "বিজয় লেআউট · SutonnyMJ এনকোডিং",
+    "probhat": "প্রভাত লেআউট · ইউনিকোড আউটপুট",
+    "phonetic": "উচ্চারণে বাংলা · amar = আমার",
+}
+SHORTCUT_ROWS = (
+    ("F12", "ইংরেজি ↔ বাংলা টগল"),
+    ("Ctrl+Alt+U", "বিজয় (ইউনিকোড)"),
+    ("Ctrl+Alt+B", "বিজয় (ANSI)"),
+    ("Ctrl+Alt+E", "ইংরেজি"),
+    ("Ctrl+Alt+P / F", "প্রভাত / ফোনেটিক (সেটিংসে চালু থাকলে)"),
+    ("Tab", "প্রথম শব্দ সাজেশন বসাও"),
+    ("Alt+1..4", "সাজেশন বেছে বসাও"),
+    ("Esc", "সাজেশন লুকাও"),
 )
 ANSI_FONT_NOTE = ("নোট: বিজয় (ANSI) মোডে লেখা SutonnyMJ এনকোডিংয়ে ওঠে। "
                   "Word-এ বাংলা দেখতে PC-তে SutonnyMJ ফন্ট ইনস্টল থাকতে হবে "
                   "(ফন্টটি লাইসেন্সের কারণে অ্যাপের সঙ্গে দেওয়া হয়নি)।")
+FONT_PREFERENCE = ("Hind Siliguri", "Nirmala UI", "Segoe UI")
+
+
+def _hex(rgb):
+    return "#%02x%02x%02x" % rgb
+
+
+def _lerp_color(c1, c2, t):
+    a = tuple(int(c1[i:i + 2], 16) for i in (1, 3, 5))
+    b = tuple(int(c2[i:i + 2], 16) for i in (1, 3, 5))
+    return _hex(tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3)))
 
 
 def settings_path():
@@ -54,7 +113,9 @@ def settings_path():
 
 def load_settings():
     defaults = {"mode": "bijoy_unicode", "indicator": True,
-                "topbar": True, "topbar_x": None, "topbar_y": None}
+                "topbar": True, "topbar_x": None, "topbar_y": None,
+                "probhat_enabled": False, "phonetic_enabled": False,
+                "suggestions_enabled": True}
     try:
         with open(settings_path(), encoding="utf-8") as fh:
             data = json.load(fh)
@@ -109,31 +170,58 @@ def set_autostart(enabled):
 
 
 def tray_image(mode):
+    """Design B tray icon: deep-green rounded tile, white mode letter,
+    small red dot (the সাদা খাতা accent)."""
     from PIL import Image, ImageDraw, ImageFont
-    size = 64
+    size = 128
+    base = (4, 106, 74)
+    light = (6, 95, 70)
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    grad = Image.new("RGB", (size, size))
+    gdraw = ImageDraw.Draw(grad)
+    for y in range(size):
+        t = y / (size - 1)
+        gdraw.line([(0, y), (size, y)],
+                   fill=tuple(round(light[i] + (base[i] - light[i]) * t)
+                              for i in range(3)))
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        [3, 3, size - 4, size - 4], radius=30, fill=255)
+    img.paste(grad, (0, 0), mask)
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle([2, 2, size - 3, size - 3], radius=14,
-                           fill=MODE_COLORS[mode] + (255,))
     try:
-        font = ImageFont.truetype("arialbd.ttf", 36)
+        font = ImageFont.truetype("arialbd.ttf", 68)
     except Exception:
         font = ImageFont.load_default()
-    draw.text((size / 2, size / 2), MODE_LETTERS[mode], font=font,
+    draw.text((size / 2 - 4, size / 2 + 2), MODE_LETTERS[mode], font=font,
               fill=(255, 255, 255, 255), anchor="mm")
+    draw.ellipse([size - 38, 14, size - 14, 38], fill=(220, 38, 38, 255))
     return img
 
 
 class KolomApp:
     def __init__(self):
         import tkinter as tk
+        import tkinter.font as tkfont
         self.tk = tk
         self.settings = load_settings()
-        self.controller = KeyboardController(self.settings["mode"])
+        self.user_words = UserWords.load(os.path.join(
+            os.path.dirname(settings_path()), "user_words.json"))
+        self.suggester = SuggestionEngine(
+            load_words(), user_counts=self.user_words.counts)
+        self.controller = KeyboardController(
+            self.settings["mode"],
+            enabled_modes=self._enabled_modes(),
+            suggester=self.suggester,
+            suggestions_enabled=self.settings.get(
+                "suggestions_enabled", True))
         self.events = queue.Queue()
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title(APP_NAME_BN)
+        families = set(tkfont.families(self.root))
+        self.font_family = next(
+            (f for f in FONT_PREFERENCE if f in families), "Segoe UI")
         try:
             self.root.iconbitmap(self._icon_path())
         except Exception:
@@ -142,15 +230,170 @@ class KolomApp:
         self._indicator = None
         self._indicator_after = None
         self._topbar = None
-        self._topbar_buttons = {}
+        self._dropdown_btn = None
+        self._dropdown = None
+        self._suggestion_pill = None
         self._topbar_drag = None
         self.tray = None
         self.hook = None
+
+    def _enabled_modes(self):
+        modes = list(MAIN_MODES)
+        if self.settings.get("probhat_enabled"):
+            modes.append("probhat")
+        if self.settings.get("phonetic_enabled"):
+            modes.append("phonetic")
+        return modes
 
     @staticmethod
     def _icon_path():
         base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
         return os.path.join(base, "kolom.ico")
+
+    # -- small design helpers --------------------------------------------------
+    def _f(self, size, bold=False):
+        return (self.font_family, size, "bold") if bold else (self.font_family, size)
+
+    @staticmethod
+    def _hover(widget, normal_bg, hover_bg):
+        widget.bind("<Enter>", lambda e: widget.configure(bg=hover_bg))
+        widget.bind("<Leave>", lambda e: widget.configure(bg=normal_bg))
+
+    def _card(self, parent, padx=16, pady=14, bg=CARD, border=BORDER):
+        """White card with a soft 1px border; returns (outer, inner)."""
+        outer = self.tk.Frame(parent, bg=border)
+        inner = self.tk.Frame(outer, bg=bg, padx=padx, pady=pady)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        return outer, inner
+
+    def _section(self, parent, title, subtitle=None):
+        tk = self.tk
+        tk.Label(parent, text=title, font=self._f(12, True), fg=INK,
+                 bg=BG).pack(anchor="w", pady=(18, 2))
+        if subtitle:
+            tk.Label(parent, text=subtitle, font=self._f(9), fg=MUTED,
+                     bg=BG).pack(anchor="w", pady=(0, 8))
+
+    def _button(self, parent, text, command, primary=False):
+        tk = self.tk
+        if primary:
+            btn = tk.Button(parent, text=text, command=command,
+                            font=self._f(10, True), relief="flat", bd=0,
+                            padx=16, pady=8, cursor="hand2", takefocus=0,
+                            bg=ACCENT, fg="white",
+                            activebackground=VIOLET, activeforeground="white")
+            self._hover(btn, ACCENT, VIOLET)
+        else:
+            btn = tk.Button(parent, text=text, command=command,
+                            font=self._f(10), relief="flat", bd=0,
+                            padx=14, pady=8, cursor="hand2", takefocus=0,
+                            bg=SOFT, fg=INDIGO,
+                            activebackground=SOFT_HOVER,
+                            activeforeground=INDIGO)
+            self._hover(btn, SOFT, SOFT_HOVER)
+        return btn
+
+    @staticmethod
+    def _round_rect(canvas, x1, y1, x2, y2, r, **kw):
+        points = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+                  x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+                  x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+        return canvas.create_polygon(points, smooth=True, **kw)
+
+    def _header(self, parent, title, subtitle, height=96):
+        """Design B header: warm paper, green logo tile, ink title,
+        red dot accent, soft-green version pill."""
+        tk = self.tk
+        canvas = tk.Canvas(parent, height=height, highlightthickness=0,
+                           bd=0, bg=BG)
+        canvas.pack(fill="x")
+
+        def draw(event=None):
+            w = canvas.winfo_width()
+            if w < 50:
+                return
+            canvas.delete("all")
+            canvas.create_rectangle(0, 0, w, height, fill=BG, outline="")
+            # green logo tile + white ক
+            self._round_rect(canvas, 22, height // 2 - 26, 74,
+                             height // 2 + 26, 14, fill=GREEN, outline="")
+            canvas.create_text(48, height // 2 + 1, text="ক",
+                               font=self._f(24, True), fill="white")
+            canvas.create_text(92, height // 2 - 13, text=title, anchor="w",
+                               font=self._f(17, True), fill=INK)
+            canvas.create_text(92, height // 2 + 15, text=subtitle,
+                               anchor="w", font=self._f(10), fill=MUTED)
+            # red dot after title block + version pill (top-right)
+            label = f"v{APP_VERSION}"
+            pw = 14 + len(label) * 8
+            self._round_rect(canvas, w - pw - 20, 18, w - 20, 42, 12,
+                             fill=SOFT, outline="")
+            canvas.create_text(w - 20 - pw / 2, 30, text=label,
+                               font=("Consolas", 9, "bold"), fill=GREEN_DARK)
+            canvas.create_oval(w - pw - 44, 26, w - pw - 32, 38,
+                               fill=RED, outline="")
+            canvas.create_line(22, height - 1, w - 22, height - 1,
+                               fill=BORDER)
+
+        canvas.bind("<Configure>", draw)
+        return canvas
+
+    def _switch_row(self, parent, label, desc, var, command):
+        """Label + description on the left, pill switch on the right."""
+        tk = self.tk
+        row = tk.Frame(parent, bg=CARD)
+        row.pack(fill="x", pady=5)
+        texts = tk.Frame(row, bg=CARD)
+        texts.pack(side="left", fill="x", expand=True)
+        tk.Label(texts, text=label, font=self._f(10, True), fg=INK,
+                 bg=CARD).pack(anchor="w")
+        if desc:
+            tk.Label(texts, text=desc, font=self._f(9), fg=MUTED,
+                     bg=CARD).pack(anchor="w")
+        canvas = tk.Canvas(row, width=46, height=26, bg=CARD,
+                           highlightthickness=0, bd=0, cursor="hand2")
+        canvas.pack(side="right", padx=(10, 0))
+
+        def draw():
+            canvas.delete("all")
+            on = bool(var.get())
+            self._round_rect(canvas, 1, 2, 45, 24, 11,
+                             fill=ACCENT if on else "#D1D5DB", outline="")
+            cx = 34 if on else 12
+            canvas.create_oval(cx - 9, 4, cx + 9, 22, fill="white",
+                               outline="")
+
+        def toggle(event=None):
+            var.set(not var.get())
+            draw()
+            command()
+
+        canvas.bind("<Button-1>", toggle)
+        draw()
+        return draw
+
+    def _scrollable(self, win):
+        """Returns an inner frame inside a vertically scrolling canvas."""
+        tk = self.tk
+        canvas = tk.Canvas(win, bg=BG, highlightthickness=0, bd=0)
+        scroll = tk.Scrollbar(win, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        inner = tk.Frame(canvas, bg=BG)
+        window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>",
+                    lambda e: canvas.itemconfigure(window_id, width=e.width))
+
+        def wheel(event):
+            canvas.yview_scroll(int(-event.delta / 120) or
+                                (-1 if event.delta > 0 else 1), "units")
+
+        canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", wheel))
+        canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+        return inner
 
     # -- lifecycle ---------------------------------------------------------
     def run(self):
@@ -158,11 +401,17 @@ class KolomApp:
         self.hook = HookService(
             self.controller,
             on_mode_change=lambda mode: self.events.put(("mode", mode)),
-            on_error=lambda msg: self.events.put(("error", msg)))
+            on_error=lambda msg: self.events.put(("error", msg)),
+            on_suggestions=lambda words: self.events.put(
+                ("suggestions", words)),
+            on_commit=lambda word: self.events.put(("commit", word)),
+            on_mouse_click=lambda x, y: self.events.put(
+                ("mouse_click", (x, y))))
+        self.hook.suggestion_bounds = self._suggestion_bounds
         self.hook.start()
         threading.Thread(target=self._run_tray, daemon=True,
                          name="kolom-tray").start()
-        self.root.after(80, self._poll_events)
+        self.root.after(30, self._poll_events)
         # Floating top bar (Bijoy Bayanno / Kontho style), shown by default.
         if self.settings.get("topbar", True):
             self.root.after(100, self._show_topbar)
@@ -184,15 +433,15 @@ class KolomApp:
         self.root.after(0, self.root.destroy)
 
     # -- tray ----------------------------------------------------------------
-    def _run_tray(self):
+    def _build_tray_menu(self):
         import pystray
-        menu = pystray.Menu(
+        return pystray.Menu(
             *[pystray.MenuItem(
                 MODE_LABELS_BN[mode],
                 (lambda m: lambda icon, item: self.events.put(("set_mode", m)))(mode),
                 checked=(lambda m: lambda item: self.controller.mode == m)(mode),
                 radio=True)
-              for mode in MODES],
+              for mode in self._enabled_modes()],
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "টপ বার দেখাও/লুকাও",
@@ -214,9 +463,13 @@ class KolomApp:
             pystray.MenuItem("বের হোন",
                              lambda icon, item: self.events.put(("quit", None))),
         )
+
+    def _run_tray(self):
+        import pystray
         self.tray = pystray.Icon(
             "kolom-keyboard", tray_image(self.controller.mode),
-            f"{APP_NAME_BN} — {MODE_LABELS_BN[self.controller.mode]}", menu)
+            f"{APP_NAME_BN} — {MODE_LABELS_BN[self.controller.mode]}",
+            self._build_tray_menu())
         self.tray.run()
 
     def _refresh_tray(self):
@@ -225,6 +478,7 @@ class KolomApp:
                 self.tray.icon = tray_image(self.controller.mode)
                 self.tray.title = (f"{APP_NAME_BN} — "
                                    f"{MODE_LABELS_BN[self.controller.mode]}")
+                self.tray.menu = self._build_tray_menu()
                 self.tray.update_menu()
             except Exception:
                 pass
@@ -247,6 +501,12 @@ class KolomApp:
                 elif kind == "topbar_toggle":
                     self._set_topbar_visible(
                         not self.settings.get("topbar", True))
+                elif kind == "suggestions":
+                    self._show_suggestions(payload)
+                elif kind == "commit":
+                    self.user_words.learn(payload)
+                elif kind == "mouse_click":
+                    self._on_mouse_click(*payload)
                 elif kind == "error":
                     from tkinter import messagebox
                     messagebox.showerror(APP_NAME_BN, payload)
@@ -255,18 +515,23 @@ class KolomApp:
                     return
         except queue.Empty:
             pass
-        self.root.after(80, self._poll_events)
+        self.root.after(30, self._poll_events)
 
     def _on_mode_changed(self, mode):
         self.settings["mode"] = mode
         save_settings(self.settings)
+        self._hide_dropdown()
+        self._show_suggestions([])
         self._refresh_tray()
         self._refresh_topbar()
         if self.settings.get("indicator", True):
             self._show_indicator(mode)
         win = self._windows.get("settings")
-        if win is not None and win.winfo_exists() and hasattr(win, "_mode_var"):
-            win._mode_var.set(mode)
+        if win is not None and win.winfo_exists():
+            if hasattr(win, "_mode_var"):
+                win._mode_var.set(mode)
+            if hasattr(win, "_refresh_mode_cards"):
+                win._refresh_mode_cards()
 
     # -- floating mode indicator ----------------------------------------------
     def _show_indicator(self, mode):
@@ -275,16 +540,21 @@ class KolomApp:
             win = tk.Toplevel(self.root)
             win.overrideredirect(True)
             win.attributes("-topmost", True)
-            label = tk.Label(win, text="", font=("Nirmala UI", 13, "bold"),
-                             fg="white", padx=18, pady=8)
-            label.pack()
+            win.configure(bg=BAR_BORDER)
+            inner = tk.Frame(win, bg=CARD, padx=16, pady=9)
+            inner.pack(fill="both", expand=True, padx=1, pady=1)
+            dot = tk.Label(inner, text="●", font=self._f(11), bg=CARD)
+            dot.pack(side="left", padx=(0, 8))
+            label = tk.Label(inner, text="", font=self._f(12, True),
+                             fg=INK, bg=CARD)
+            label.pack(side="left")
+            win._dot = dot
             win._label = label
             self._indicator = win
             self._make_no_activate(win)
         win = self._indicator
-        color = "#%02x%02x%02x" % MODE_COLORS[mode]
-        win.configure(bg=color)
-        win._label.configure(bg=color, text=MODE_LABELS_BN[mode])
+        win._dot.configure(fg=_hex(MODE_COLORS[mode]))
+        win._label.configure(text=MODE_LABELS_BN[mode])
         win.update_idletasks()
         width, height = win.winfo_reqwidth(), win.winfo_reqheight()
         x = win.winfo_screenwidth() - width - 24
@@ -304,10 +574,14 @@ class KolomApp:
             self._show_topbar()
         elif self._topbar is not None and self._topbar.winfo_exists():
             self._topbar.withdraw()
+            self._hide_dropdown()
         self._refresh_tray()
         win = self._windows.get("settings")
-        if win is not None and win.winfo_exists() and hasattr(win, "_topbar_var"):
-            win._topbar_var.set(bool(visible))
+        if win is not None and win.winfo_exists():
+            if hasattr(win, "_topbar_var"):
+                win._topbar_var.set(bool(visible))
+            if hasattr(win, "_refresh_switches"):
+                win._refresh_switches()
 
     def _show_topbar(self):
         if self._topbar is None or not self._topbar.winfo_exists():
@@ -321,45 +595,63 @@ class KolomApp:
         win = tk.Toplevel(self.root)
         win.overrideredirect(True)
         win.attributes("-topmost", True)
-        win.configure(bg="#d0d3e8")  # 1px border via padding below
-        bar = tk.Frame(win, bg="white", padx=6, pady=4)
+        win.configure(bg=BAR_BORDER)  # 1px warm border via padding below
+        bar = tk.Frame(win, bg=BAR_BG, padx=10, pady=7)
         bar.pack(fill="both", expand=True, padx=1, pady=1)
 
-        logo = tk.Label(bar, text="ক", font=("Nirmala UI", 14, "bold"),
-                        fg="white", bg="#3f3ab7", padx=8, pady=1)
+        logo = tk.Label(bar, text="ক", font=self._f(15, True),
+                        fg="white", bg=GREEN, padx=10, pady=3)
         logo.pack(side="left")
-        name = tk.Label(bar, text="কলম", font=("Nirmala UI", 11, "bold"),
-                        fg="#1e1b4b", bg="white", padx=6)
-        name.pack(side="left")
+        name = tk.Label(bar, text="কলম", font=self._f(12, True),
+                        fg=INK, bg=BAR_BG)
+        name.pack(side="left", padx=(8, 2))
+        dot = tk.Label(bar, text="●", font=self._f(8), fg=RED, bg=BAR_BG)
+        dot.pack(side="left", padx=(0, 4))
+        divider = tk.Frame(bar, bg=BORDER, width=1)
+        divider.pack(side="left", fill="y", padx=6, pady=4)
 
-        self._topbar_buttons = {}
-        for mode in MODES:
-            btn = tk.Button(
-                bar, text=TOPBAR_LABELS[mode],
-                font=("Nirmala UI", 10), relief="flat", bd=0,
-                padx=9, pady=4, takefocus=0, cursor="hand2",
-                command=(lambda m: lambda: self._topbar_choose(m))(mode))
+        # Mode dropdown (main 3 + enabled optional modes)
+        outline = tk.Frame(bar, bg=GREEN)
+        outline.pack(side="left")
+        self._dropdown_btn = tk.Button(
+            outline, text="", font=self._f(10, True), relief="flat", bd=0,
+            padx=14, pady=6, takefocus=0, cursor="hand2",
+            bg="#F2F8F4", fg=INK,
+            activebackground=SOFT, activeforeground=INK,
+            command=self._toggle_dropdown)
+        self._dropdown_btn.pack(padx=1, pady=1)
+        self._hover(self._dropdown_btn, "#F2F8F4", SOFT)
+
+        divider2 = tk.Frame(bar, bg=BORDER, width=1)
+        divider2.pack(side="left", fill="y", padx=6, pady=4)
+
+        for symbol, action in (("⇄", "converter"),
+                               ("⌨", "chart"),
+                               ("⚙", "settings")):
+            btn = tk.Button(bar, text=symbol,
+                            font=("Segoe UI Symbol", 13),
+                            relief="flat", bd=0, padx=9, pady=3,
+                            takefocus=0, cursor="hand2",
+                            bg=BAR_BG, fg=BAR_MUTED,
+                            activebackground=BAR_HOVER,
+                            activeforeground=INK,
+                            command=(lambda a: lambda: self._open_window(a))(action))
             btn.pack(side="left", padx=1)
-            self._topbar_buttons[mode] = btn
-
-        for text, action in (("কনভার্টার", "converter"),
-                             ("চার্ট", "chart"),
-                             ("সেটিংস", "settings")):
-            tk.Button(bar, text=text, font=("Nirmala UI", 10),
-                      relief="flat", bd=0, padx=8, pady=4, takefocus=0,
-                      cursor="hand2", bg="white", fg="#3f3ab7",
-                      activebackground="#eef0fa",
-                      command=(lambda a: lambda: self._open_window(a))(action)
-                      ).pack(side="left", padx=1)
-        tk.Button(bar, text="—", font=("Nirmala UI", 11, "bold"),
-                  relief="flat", bd=0, padx=8, pady=4, takefocus=0,
-                  cursor="hand2", bg="white", fg="#555555",
-                  activebackground="#eef0fa",
-                  command=lambda: self._set_topbar_visible(False)
-                  ).pack(side="left", padx=1)
+            btn.bind("<Enter>", lambda e, b=btn: b.configure(
+                bg=BAR_HOVER, fg=INK))
+            btn.bind("<Leave>", lambda e, b=btn: b.configure(
+                bg=BAR_BG, fg=BAR_MUTED))
+        hide = tk.Button(bar, text="—", font=self._f(12, True),
+                         relief="flat", bd=0, padx=9, pady=4, takefocus=0,
+                         cursor="hand2", bg=BAR_BG, fg=BAR_MUTED,
+                         activebackground=BAR_HOVER, activeforeground=INK,
+                         command=lambda: self._set_topbar_visible(False))
+        hide.pack(side="left", padx=1)
+        hide.bind("<Enter>", lambda e: hide.configure(bg=BAR_HOVER, fg=INK))
+        hide.bind("<Leave>", lambda e: hide.configure(bg=BAR_BG, fg=BAR_MUTED))
 
         # Drag by the logo / name / bar background; position is remembered.
-        for widget in (bar, logo, name):
+        for widget in (bar, logo, name, dot):
             widget.bind("<ButtonPress-1>", self._topbar_drag_start)
             widget.bind("<B1-Motion>", self._topbar_drag_move)
             widget.bind("<ButtonRelease-1>", self._topbar_drag_end)
@@ -368,7 +660,7 @@ class KolomApp:
         x, y = self.settings.get("topbar_x"), self.settings.get("topbar_y")
         if not isinstance(x, int) or not isinstance(y, int):
             x = max(0, (win.winfo_screenwidth() - win.winfo_reqwidth()) // 2)
-            y = 8
+            y = 10
         win.geometry(f"+{x}+{y}")
         self._topbar = win
         # Clicking the bar must never steal focus from Word/Chrome.
@@ -379,19 +671,158 @@ class KolomApp:
         self._on_mode_changed(mode)
 
     def _refresh_topbar(self):
-        if self._topbar is None or not self._topbar.winfo_exists():
+        if self._dropdown_btn is not None:
+            try:
+                self._dropdown_btn.configure(
+                    text=f"● {TOPBAR_LABELS[self.controller.mode]}  ▾")
+            except Exception:
+                pass
+
+    # -- mode dropdown menu --------------------------------------------------
+    def _toggle_dropdown(self):
+        if self._dropdown is not None and self._dropdown.winfo_exists() \
+                and self._dropdown.winfo_viewable():
+            self._hide_dropdown()
+        else:
+            self._show_dropdown()
+
+    def _hide_dropdown(self):
+        if self._dropdown is not None and self._dropdown.winfo_exists():
+            self._dropdown.withdraw()
+
+    def _show_dropdown(self):
+        tk = self.tk
+        if self._dropdown is not None and self._dropdown.winfo_exists():
+            self._dropdown.destroy()
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg=BORDER)
+        card = tk.Frame(win, bg=CARD, padx=6, pady=6)
+        card.pack(fill="both", expand=True, padx=1, pady=1)
+        for mode in self._enabled_modes():
+            active = mode == self.controller.mode
+            row_bg = SOFT if active else CARD
+            row = tk.Frame(card, bg=row_bg, padx=12, pady=8, cursor="hand2")
+            row.pack(fill="x", pady=1)
+            dot = tk.Label(row, text="●", font=self._f(9),
+                           fg=_hex(MODE_COLORS[mode]), bg=row_bg)
+            dot.pack(side="left", padx=(0, 10))
+            label = tk.Label(row, text=TOPBAR_LABELS[mode],
+                             font=self._f(11, active), fg=INK, bg=row_bg)
+            label.pack(side="left")
+            check = tk.Label(row, text="✓" if active else "",
+                             font=self._f(11, True), fg=GREEN, bg=row_bg)
+            check.pack(side="right", padx=(24, 0))
+            for widget in (row, dot, label, check):
+                widget.bind("<Button-1>",
+                            (lambda m: lambda e: self._topbar_choose(m))(mode))
+                if not active:
+                    widget.bind("<Enter>", lambda e, r=row, ws=(dot, label, check):
+                                [w.configure(bg=BAR_HOVER) for w in (r,) + ws])
+                    widget.bind("<Leave>", lambda e, r=row, ws=(dot, label, check):
+                                [w.configure(bg=CARD) for w in (r,) + ws])
+        win.update_idletasks()
+        if self._topbar is not None and self._topbar.winfo_exists():
+            x = self._topbar.winfo_x() + 110
+            y = (self._topbar.winfo_y() + self._topbar.winfo_height() + 6)
+        else:
+            x, y = 100, 60
+        win.geometry(f"+{x}+{y}")
+        self._dropdown = win
+        self._make_no_activate(win)
+        win.deiconify()
+        win.lift()
+
+    # -- word suggestion pill --------------------------------------------------
+    def _suggestion_bounds(self):
+        pill = self._suggestion_pill
+        if pill is None or not pill.winfo_exists() \
+                or not pill.winfo_viewable():
+            return None
+        x, y = pill.winfo_x(), pill.winfo_y()
+        return (x, y, x + pill.winfo_width(), y + pill.winfo_height())
+
+    def _show_suggestions(self, words):
+        tk = self.tk
+        if not words:
+            if self._suggestion_pill is not None \
+                    and self._suggestion_pill.winfo_exists():
+                self._suggestion_pill.withdraw()
             return
-        for mode, btn in self._topbar_buttons.items():
-            if mode == self.controller.mode:
-                color = "#%02x%02x%02x" % MODE_COLORS[mode]
-                btn.configure(bg=color, fg="white",
-                              activebackground=color, activeforeground="white",
-                              font=("Nirmala UI", 10, "bold"))
+        if self._suggestion_pill is not None \
+                and self._suggestion_pill.winfo_exists():
+            self._suggestion_pill.destroy()
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg=BORDER)
+        bar = tk.Frame(win, bg=CARD, padx=6, pady=5)
+        bar.pack(fill="both", expand=True, padx=1, pady=1)
+        for index, word in enumerate(words[:4]):
+            if index == 0:
+                chip = tk.Button(
+                    bar, text=word, font=self._f(11, True), relief="flat",
+                    bd=0, padx=14, pady=5, takefocus=0, cursor="hand2",
+                    bg=GREEN, fg="white", activebackground=GREEN_DARK,
+                    activeforeground="white",
+                    command=(lambda i: lambda: self._accept_suggestion(i))(index))
             else:
-                btn.configure(bg="#eef0fa", fg="#222222",
-                              activebackground="#e2e5f5",
-                              activeforeground="#222222",
-                              font=("Nirmala UI", 10))
+                chip = tk.Button(
+                    bar, text=word, font=self._f(11), relief="flat", bd=0,
+                    padx=14, pady=5, takefocus=0, cursor="hand2",
+                    bg="#F3EFE3", fg=INK, activebackground=BAR_HOVER,
+                    activeforeground=INK,
+                    command=(lambda i: lambda: self._accept_suggestion(i))(index))
+                self._hover(chip, "#F3EFE3", BAR_HOVER)
+            chip.pack(side="left", padx=2)
+        tk.Label(bar, text="Tab", font=("Consolas", 8), fg=MUTED,
+                 bg=CARD).pack(side="left", padx=(6, 4))
+        win.update_idletasks()
+        width, height = win.winfo_reqwidth(), win.winfo_reqheight()
+        pos = None
+        try:
+            from win_hook import caret_screen_pos
+            pos = caret_screen_pos()
+        except Exception:
+            pos = None
+        if pos is not None:
+            x, y = pos[0], pos[1] + 4
+        elif self._topbar is not None and self._topbar.winfo_exists() \
+                and self._topbar.winfo_viewable():
+            x = self._topbar.winfo_x()
+            y = self._topbar.winfo_y() + self._topbar.winfo_height() + 6
+        else:
+            x = max(0, (win.winfo_screenwidth() - width) // 2)
+            y = 64
+        x = max(0, min(x, win.winfo_screenwidth() - width - 4))
+        y = max(0, min(y, win.winfo_screenheight() - height - 4))
+        win.geometry(f"+{x}+{y}")
+        self._suggestion_pill = win
+        self._make_no_activate(win)
+        win.deiconify()
+        win.lift()
+
+    def _accept_suggestion(self, index):
+        decision = self.controller.accept_suggestion(index)
+        self._show_suggestions([])
+        if decision is None:
+            return
+        if self.hook is not None:
+            self.hook.enqueue(decision)
+        if decision.get("committed"):
+            self.user_words.learn(decision["committed"])
+
+    def _on_mouse_click(self, x, y):
+        # Close the dropdown when clicking anywhere outside it/top bar.
+        for win in (self._dropdown, self._topbar):
+            if win is not None and win.winfo_exists() \
+                    and win.winfo_viewable():
+                wx, wy = win.winfo_x(), win.winfo_y()
+                if wx <= x <= wx + win.winfo_width() \
+                        and wy <= y <= wy + win.winfo_height():
+                    return
+        self._hide_dropdown()
 
     def _topbar_drag_start(self, event):
         self._topbar_drag = (event.x_root - self._topbar.winfo_x(),
@@ -449,90 +880,197 @@ class KolomApp:
         win = tk.Toplevel(self.root)
         win.title(title)
         win.geometry(size)
+        win.configure(bg=BG)
+        win.minsize(480, 420)
         try:
             win.iconbitmap(self._icon_path())
         except Exception:
             pass
         return win
 
+    def _footer(self, parent):
+        tk = self.tk
+        footer = tk.Frame(parent, bg=BG)
+        footer.pack(fill="x", pady=(20, 6))
+        tk.Label(footer, text=f"ডেভেলপার: {DEVELOPER_NAME}",
+                 font=self._f(10, True), fg=INK, bg=BG).pack()
+        link = tk.Label(footer, text=DEVELOPER_URL,
+                        font=self._f(9), fg=ACCENT, bg=BG, cursor="hand2")
+        link.pack(pady=(1, 0))
+        link.bind("<Button-1>", lambda e: webbrowser.open(DEVELOPER_URL))
+        link.bind("<Enter>", lambda e: link.configure(fg=VIOLET))
+        link.bind("<Leave>", lambda e: link.configure(fg=ACCENT))
+
     def _build_settings(self):
         tk = self.tk
-        win = self._new_window(f"{APP_NAME_BN} — সেটিংস", "460x640")
-        frame = tk.Frame(win, padx=18, pady=14)
+        win = self._new_window(f"{APP_NAME_BN} — সেটিংস", "580x760")
+        self._header(win, APP_NAME_BN,
+                     "বিজয় · প্রভাত · ফোনেটিক — এক অ্যাপেই সব বাংলা টাইপিং")
+        body = self._scrollable(win)
+        frame = tk.Frame(body, bg=BG, padx=22, pady=4)
         frame.pack(fill="both", expand=True)
-        tk.Label(frame, text=f"{APP_NAME_BN}  v{APP_VERSION}",
-                 font=("Nirmala UI", 16, "bold")).pack(anchor="w")
-        tk.Label(frame, text="টাইপিং মোড বেছে নিন (F12 দিয়ে যেকোনো সময় বদলানো যায়):",
-                 font=("Nirmala UI", 10)).pack(anchor="w", pady=(10, 4))
+
+        # --- mode cards ---------------------------------------------------
+        self._section(frame, "টাইপিং মোড",
+                      "মেইন ৩টি মোড টপ বারের ড্রপডাউনে থাকে; "
+                      "F12 দিয়ে বাংলা ↔ ইংরেজি বদলানো যায়")
         mode_var = tk.StringVar(value=self.controller.mode)
         win._mode_var = mode_var
+        cards = {}
 
-        def choose():
-            self.controller.set_mode(mode_var.get())
-            self._on_mode_changed(mode_var.get())
+        def choose(mode):
+            mode_var.set(mode)
+            self.controller.set_mode(mode)
+            self._on_mode_changed(mode)
 
-        for mode in MODES:
-            tk.Radiobutton(frame, text=MODE_LABELS_BN[mode], value=mode,
-                           variable=mode_var, command=choose,
-                           font=("Nirmala UI", 11)).pack(anchor="w")
+        for mode in MAIN_MODES:
+            outer, inner = self._card(frame, padx=14, pady=10)
+            outer.pack(fill="x", pady=4)
+            tile = tk.Label(inner, text=MODE_LETTERS[mode],
+                            font=self._f(13, True), fg="white",
+                            bg=_hex(MODE_COLORS[mode]), padx=11, pady=6)
+            tile.pack(side="left")
+            texts = tk.Frame(inner, bg=CARD)
+            texts.pack(side="left", fill="x", expand=True, padx=(14, 0))
+            name_lbl = tk.Label(texts, text=MODE_LABELS_BN[mode],
+                                font=self._f(11, True), fg=INK, bg=CARD)
+            name_lbl.pack(anchor="w")
+            desc_lbl = tk.Label(
+                texts, text=f"{MODE_DESCS[mode]}  ·  {MODE_SHORTCUTS[mode]}",
+                font=self._f(9), fg=MUTED, bg=CARD)
+            desc_lbl.pack(anchor="w")
+            check = tk.Label(inner, text="✓", font=self._f(14, True),
+                             fg=ACCENT, bg=CARD)
+            check.pack(side="right", padx=(8, 2))
+            cards[mode] = (outer, inner, texts, name_lbl, desc_lbl, check)
+            for widget in (outer, inner, tile, texts, name_lbl, desc_lbl,
+                           check):
+                widget.configure(cursor="hand2")
+                widget.bind("<Button-1>",
+                            (lambda m: lambda e: choose(m))(mode))
 
-        indicator_var = tk.BooleanVar(value=self.settings.get("indicator", True))
+        def refresh_cards():
+            for mode, (outer, inner, texts, name_lbl, desc_lbl,
+                       check) in cards.items():
+                selected = mode == self.controller.mode
+                outer.configure(bg=ACCENT if selected else BORDER)
+                bg = SOFT if selected else CARD
+                for widget in (inner, texts, name_lbl, desc_lbl, check):
+                    widget.configure(bg=bg)
+                check.configure(text="✓" if selected else "")
+
+        win._refresh_mode_cards = refresh_cards
+        refresh_cards()
+
+        # --- toggles ---------------------------------------------------------
+        self._section(frame, "সেটিংস")
+        outer, inner = self._card(frame, padx=16, pady=8)
+        outer.pack(fill="x")
+
+        probhat_var = tk.BooleanVar(
+            value=self.settings.get("probhat_enabled", False))
+        phonetic_var = tk.BooleanVar(
+            value=self.settings.get("phonetic_enabled", False))
+        suggestions_var = tk.BooleanVar(
+            value=self.settings.get("suggestions_enabled", True))
+        topbar_var = tk.BooleanVar(value=self.settings.get("topbar", True))
+        win._topbar_var = topbar_var
+        indicator_var = tk.BooleanVar(
+            value=self.settings.get("indicator", True))
+        autostart_var = tk.BooleanVar(value=autostart_enabled())
 
         def toggle_indicator():
             self.settings["indicator"] = indicator_var.get()
             save_settings(self.settings)
 
-        tk.Checkbutton(frame, text="মোড বদলালে স্ক্রিনে ছোট নির্দেশক দেখাও",
-                       variable=indicator_var, command=toggle_indicator,
-                       font=("Nirmala UI", 10)).pack(anchor="w", pady=(10, 0))
-        topbar_var = tk.BooleanVar(value=self.settings.get("topbar", True))
-        win._topbar_var = topbar_var
-        tk.Checkbutton(frame, text="স্ক্রিনের উপরে টপ বার দেখাও",
-                       variable=topbar_var,
-                       command=lambda: self._set_topbar_visible(topbar_var.get()),
-                       font=("Nirmala UI", 10)).pack(anchor="w")
-        autostart_var = tk.BooleanVar(value=autostart_enabled())
-
         def toggle_autostart():
             set_autostart(autostart_var.get())
             self._refresh_tray()
 
-        tk.Checkbutton(frame, text="Windows চালুর সঙ্গে অটো-স্টার্ট",
-                       variable=autostart_var, command=toggle_autostart,
-                       font=("Nirmala UI", 10)).pack(anchor="w")
+        def toggle_optional():
+            self.settings["probhat_enabled"] = probhat_var.get()
+            self.settings["phonetic_enabled"] = phonetic_var.get()
+            save_settings(self.settings)
+            new_mode = self.controller.set_enabled_modes(
+                self._enabled_modes())
+            self._hide_dropdown()
+            self._refresh_tray()
+            self._refresh_topbar()
+            if new_mode:
+                self._on_mode_changed(new_mode)
 
-        tk.Label(frame, text="এখানে ক্লিক করে টাইপ করে টেস্ট করুন:",
-                 font=("Nirmala UI", 11, "bold")).pack(anchor="w", pady=(14, 2))
-        test_box = tk.Text(frame, height=2, font=("Nirmala UI", 13),
-                           wrap="word")
-        test_box.pack(fill="x")
-        tk.Label(frame, text="বিজয় মোডে g f m f v চাপলে ‘আমার’ আসার কথা। "
-                             "না এলে ট্রে আইকন থেকে মোড বদলে আবার দেখুন।",
-                 font=("Nirmala UI", 9), fg="#555555").pack(anchor="w",
-                                                            pady=(2, 0))
-        tk.Label(frame, text="শর্টকাট:", font=("Nirmala UI", 11, "bold")
-                 ).pack(anchor="w", pady=(14, 2))
-        tk.Label(frame, text=SHORTCUTS_TEXT, font=("Nirmala UI", 10),
+        def toggle_suggestions():
+            self.settings["suggestions_enabled"] = suggestions_var.get()
+            save_settings(self.settings)
+            self.controller.suggestions_enabled = suggestions_var.get()
+            if not suggestions_var.get():
+                self.controller.current_suggestions = []
+                self._show_suggestions([])
+
+        redraws = [
+            self._switch_row(inner, "প্রভাত মোড",
+                             "টপ বারের ড্রপডাউনে যোগ করুন", probhat_var,
+                             toggle_optional),
+            self._switch_row(inner, "ফোনেটিক মোড",
+                             "টপ বারের ড্রপডাউনে যোগ করুন", phonetic_var,
+                             toggle_optional),
+            self._switch_row(inner, "শব্দ সাজেশন",
+                             "লেখার সময় অটোমেটিক · Tab দিয়ে বসান",
+                             suggestions_var, toggle_suggestions),
+            self._switch_row(inner, "টপ বার",
+                             "স্ক্রিনের উপরে ভাসমান মোড বার", topbar_var,
+                             lambda: self._set_topbar_visible(
+                                 topbar_var.get())),
+            self._switch_row(inner, "মোড নির্দেশক",
+                             "মোড বদলালে স্ক্রিনের কোণে ছোট পিল দেখাও",
+                             indicator_var, toggle_indicator),
+            self._switch_row(inner, "অটো-স্টার্ট",
+                             "Windows চালুর সঙ্গে কলম চালু হোক",
+                             autostart_var, toggle_autostart),
+        ]
+        win._refresh_switches = lambda: [r() for r in redraws]
+
+        # --- shortcuts ---------------------------------------------------------
+        self._section(frame, "শর্টকাট")
+        outer, inner = self._card(frame, padx=16, pady=10)
+        outer.pack(fill="x")
+        for keys, desc in SHORTCUT_ROWS:
+            row = tk.Frame(inner, bg=CARD)
+            row.pack(fill="x", pady=3)
+            tk.Label(row, text=keys, font=("Consolas", 9, "bold"),
+                     fg=INDIGO, bg=SOFT, relief="solid", bd=1,
+                     padx=8, pady=3).pack(side="left")
+            tk.Label(row, text=desc, font=self._f(10), fg=INK,
+                     bg=CARD).pack(side="left", padx=(14, 0))
+
+        # --- ANSI note ---------------------------------------------------------
+        outer, inner = self._card(frame, padx=16, pady=12,
+                                  bg=AMBER_BG, border=AMBER_BORDER)
+        outer.pack(fill="x", pady=(16, 0))
+        tk.Label(inner, text=ANSI_FONT_NOTE, font=self._f(9),
+                 fg=AMBER_TEXT, bg=AMBER_BG, wraplength=480,
                  justify="left").pack(anchor="w")
-        tk.Label(frame, text=ANSI_FONT_NOTE, font=("Nirmala UI", 9),
-                 wraplength=420, justify="left", fg="#555555"
-                 ).pack(anchor="w", pady=(12, 0))
-        link = tk.Label(frame, text=f"ডেভেলপার: {DEVELOPER_NAME} — {DEVELOPER_URL}",
-                        font=("Nirmala UI", 10, "underline"), fg="#3f3ab7",
-                        cursor="hand2")
-        link.pack(anchor="w", pady=(14, 0))
-        link.bind("<Button-1>", lambda e: webbrowser.open(DEVELOPER_URL))
+
+        self._footer(frame)
         return win
 
     def _build_chart(self):
         tk = self.tk
         from chart_text import CHART_TEXT
-        win = self._new_window(f"{APP_NAME_BN} — লেআউট চার্ট", "640x620")
-        text = tk.Text(win, font=("Consolas", 11), wrap="none",
-                       padx=14, pady=12)
+        win = self._new_window(f"{APP_NAME_BN} — লেআউট চার্ট", "680x660")
+        self._header(win, "লেআউট চার্ট",
+                     "বিজয় · প্রভাত · ফোনেটিক — কোন কিতে কোন অক্ষর",
+                     height=84)
+        frame = tk.Frame(win, bg=BG, padx=22, pady=16)
+        frame.pack(fill="both", expand=True)
+        outer, inner = self._card(frame, padx=6, pady=6)
+        outer.pack(fill="both", expand=True)
+        text = tk.Text(inner, font=("Consolas", 11), wrap="none", width=1,
+                       relief="flat", bd=0, bg=CARD, fg=INK,
+                       padx=14, pady=12, spacing1=2, spacing3=2)
         text.insert("1.0", CHART_TEXT)
         text.configure(state="disabled")
-        scroll = tk.Scrollbar(win, command=text.yview)
+        scroll = tk.Scrollbar(inner, command=text.yview)
         text.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         text.pack(fill="both", expand=True)
@@ -541,17 +1079,24 @@ class KolomApp:
     def _build_converter(self):
         tk = self.tk
         from converter import unicode_to_bijoy, bijoy_to_unicode
-        win = self._new_window(f"{APP_NAME_BN} — কনভার্টার", "640x560")
-        frame = tk.Frame(win, padx=16, pady=12)
+        win = self._new_window(f"{APP_NAME_BN} — কনভার্টার", "680x640")
+        self._header(win, "কনভার্টার",
+                     "ইউনিকোড বাংলা ↔ বিজয় ANSI (SutonnyMJ)", height=84)
+        frame = tk.Frame(win, bg=BG, padx=22, pady=8)
         frame.pack(fill="both", expand=True)
-        tk.Label(frame, text="ইউনিকোড বাংলা:", font=("Nirmala UI", 11, "bold")
-                 ).pack(anchor="w")
-        uni = tk.Text(frame, height=7, font=("Nirmala UI", 12), wrap="word")
-        uni.pack(fill="x", pady=(2, 8))
-        tk.Label(frame, text="বিজয় ANSI (SutonnyMJ):",
-                 font=("Nirmala UI", 11, "bold")).pack(anchor="w")
-        ansi = tk.Text(frame, height=7, font=("SutonnyMJ", 14), wrap="word")
-        ansi.pack(fill="x", pady=(2, 8))
+
+        def text_card(title, font):
+            self._section(frame, title)
+            outer, inner = self._card(frame, padx=10, pady=8)
+            outer.pack(fill="x")
+            box = tk.Text(inner, height=6, width=1, font=font, wrap="word",
+                          relief="flat", bd=0, bg=CARD, fg=INK,
+                          insertbackground=ACCENT, padx=6, pady=6)
+            box.pack(fill="x")
+            return box
+
+        uni = text_card("ইউনিকোড বাংলা", self._f(13))
+        ansi = text_card("বিজয় ANSI (SutonnyMJ)", ("SutonnyMJ", 15))
 
         def to_ansi():
             ansi.delete("1.0", "end")
@@ -565,19 +1110,24 @@ class KolomApp:
             win.clipboard_clear()
             win.clipboard_append(widget.get("1.0", "end-1c"))
 
-        row = tk.Frame(frame)
-        row.pack(fill="x")
-        tk.Button(row, text="ইউনিকোড → বিজয় ANSI", command=to_ansi,
-                  font=("Nirmala UI", 10)).pack(side="left", padx=(0, 6))
-        tk.Button(row, text="বিজয় ANSI → ইউনিকোড", command=to_unicode,
-                  font=("Nirmala UI", 10)).pack(side="left", padx=(0, 6))
-        tk.Button(row, text="ANSI কপি", command=lambda: copy(ansi),
-                  font=("Nirmala UI", 10)).pack(side="left", padx=(0, 6))
-        tk.Button(row, text="ইউনিকোড কপি", command=lambda: copy(uni),
-                  font=("Nirmala UI", 10)).pack(side="left")
-        tk.Label(frame, text=ANSI_FONT_NOTE, font=("Nirmala UI", 9),
-                 wraplength=600, justify="left", fg="#555555"
-                 ).pack(anchor="w", pady=(12, 0))
+        row = tk.Frame(frame, bg=BG)
+        row.pack(fill="x", pady=(18, 0))
+        self._button(row, "ইউনিকোড → বিজয় ANSI", to_ansi,
+                     primary=True).pack(side="left", padx=(0, 8))
+        self._button(row, "বিজয় ANSI → ইউনিকোড", to_unicode,
+                     primary=True).pack(side="left", padx=(0, 8))
+        self._button(row, "ANSI কপি",
+                     lambda: copy(ansi)).pack(side="left", padx=(0, 8))
+        self._button(row, "ইউনিকোড কপি",
+                     lambda: copy(uni)).pack(side="left")
+
+        outer, inner = self._card(frame, padx=16, pady=12,
+                                  bg=AMBER_BG, border=AMBER_BORDER)
+        outer.pack(fill="x", pady=(16, 0))
+        tk.Label(inner, text=ANSI_FONT_NOTE, font=self._f(9),
+                 fg=AMBER_TEXT, bg=AMBER_BG, wraplength=580,
+                 justify="left").pack(anchor="w")
+        self._footer(frame)
         return win
 
 
