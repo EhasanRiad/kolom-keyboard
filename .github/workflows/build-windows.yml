@@ -24,7 +24,9 @@ jobs:
       - name: Build KolomKeyboard.exe (onefile, windowed)
         run: >
           pyinstaller --onefile --windowed --name KolomKeyboard
-          --icon kolom.ico --add-data "kolom.ico;." --add-data "words_bn.txt;." --add-data "fonts;fonts" main.py
+          --icon kolom.ico --add-data "kolom.ico;." --add-data "words_bn.txt;." --add-data "fonts;fonts"
+          --collect-all sherpa_onnx --collect-binaries sherpa_onnx
+          --collect-all sounddevice main.py
       - name: Build KolomKeyboard-Setup.exe installer (Inno Setup)
         shell: pwsh
         run: |
@@ -59,13 +61,15 @@ jobs:
 
           **ডাউনলোড:** নিচের ``KolomKeyboard-Setup.exe`` ইনস্টল করুন।
 
-          নতুন v1.5.0:
-          - **ইন-অ্যাপ আপডেট:** নতুন সংস্করণ এলে অ্যাপই জানাবে, এক ক্লিকে আপডেট —
-            আর আনইনস্টল করতে হবে না। ট্রে মেনু ও সেটিংসে "আপডেট চেক করুন"।
-          - **ছোট টপ বার** আর **কার্সরের নিচে সাজেশন**।
-          - **Hind Siliguri ফন্ট** অ্যাপের সঙ্গেই বান্ডেল করা।
+          নতুন v1.6.0:
+          - **বাংলা ভয়েস টাইপিং:** Ctrl+Alt+V বা টপ বারের মাইক বোতামে
+            বাংলায় বললেই কার্সরে লেখা উঠবে। প্রথমবার প্রায় ৮৩ MB মডেল
+            ডাউনলোড হবে, তারপর সম্পূর্ণ অফলাইন — অডিও PC-র বাইরে যায় না।
+            "দাঁড়ি / কমা / প্রশ্ন চিহ্ন / নতুন লাইন" বললেই যতিচিহ্ন বসবে।
+          - ইন-অ্যাপ আপডেট, ছোট টপ বার, কার্সরে সাজেশন, Hind Siliguri ফন্ট।
 
-          শর্টকাট: F12 বাংলা ↔ ইংরেজি, Ctrl+Alt+U বিজয় ইউনিকোড,
+          শর্টকাট: Ctrl+Alt+V ভয়েস টাইপিং, F12 বাংলা ↔ ইংরেজি,
+          Ctrl+Alt+U বিজয় ইউনিকোড,
           Ctrl+Alt+B বিজয় ANSI, Ctrl+Alt+E ইংরেজি,
           Ctrl+Alt+P/F প্রভাত/ফোনেটিক (সেটিংসে চালু থাকলে)।
           সঙ্গে লেআউট চার্ট, ইউনিকোড ↔ বিজয় কনভার্টার, ট্রে আইকন, অটো-স্টার্ট।

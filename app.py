@@ -24,6 +24,7 @@ import webbrowser
 from version import (APP_NAME, APP_NAME_BN, APP_VERSION, DEVELOPER_NAME,
                      DEVELOPER_URL, GITHUB_REPO)
 import updater
+import voice
 from engine import MODES, MODE_LABELS_BN, MODE_LETTERS
 from controller import KeyboardController, MAIN_MODES, OPTIONAL_MODES
 from suggestions import SuggestionEngine, UserWords, load_words
@@ -86,9 +87,10 @@ SHORTCUT_ROWS = (
     ("Ctrl+Alt+B", "বিজয় (ANSI)"),
     ("Ctrl+Alt+E", "ইংরেজি"),
     ("Ctrl+Alt+P / F", "প্রভাত / ফোনেটিক (সেটিংসে চালু থাকলে)"),
+    ("Ctrl+Alt+V", "ভয়েস টাইপিং চালু/বন্ধ"),
     ("Tab", "প্রথম শব্দ সাজেশন বসাও"),
     ("Alt+1..4", "সাজেশন বেছে বসাও"),
-    ("Esc", "সাজেশন লুকাও"),
+    ("Esc", "সাজেশন লুকাও / ভয়েস বাতিল"),
 )
 ANSI_FONT_NOTE = ("নোট: বিজয় (ANSI) মোডে লেখা SutonnyMJ এনকোডিংয়ে ওঠে। "
                   "Word-এ বাংলা দেখতে PC-তে SutonnyMJ ফন্ট ইনস্টল থাকতে হবে "
@@ -136,7 +138,7 @@ def load_settings():
     defaults = {"mode": "bijoy_unicode", "indicator": True,
                 "topbar": True, "topbar_x": None, "topbar_y": None,
                 "probhat_enabled": False, "phonetic_enabled": False,
-                "suggestions_enabled": True,
+                "suggestions_enabled": True, "voice_enabled": True,
                 "auto_update": True, "skipped_version": "",
                 "last_update_check": 0}
     try:
@@ -262,6 +264,19 @@ class KolomApp:
         self._update_win = None
         self._update_busy = False
         self._topbar_drag = None
+        self._mic_btn = None
+        self._voice_pill = None
+        self._voice_after = None
+        self._voice_started = 0.0
+        self._voice_formatter = voice.SegmentFormatter()
+        self._voice_download_busy = False
+        self._voice_download_win = None
+        self.voice_engine = voice.VoiceEngine(
+            on_partial=lambda text: self.events.put(("voice_partial", text)),
+            on_final=lambda text: self.events.put(("voice_final", text)),
+            on_error=lambda msg: self.events.put(("voice_error", msg)),
+            on_stopped=lambda reason: self.events.put(
+                ("voice_stopped", reason)))
         self.tray = None
         self.hook = None
 
@@ -434,8 +449,11 @@ class KolomApp:
                 ("suggestions", words)),
             on_commit=lambda word: self.events.put(("commit", word)),
             on_mouse_click=lambda x, y: self.events.put(
-                ("mouse_click", (x, y))))
+                ("mouse_click", (x, y))),
+            on_voice_toggle=lambda: self.events.put(("voice_toggle", None)),
+            on_voice_cancel=lambda: self.events.put(("voice_cancel", None)))
         self.hook.suggestion_bounds = self._suggestion_bounds
+        self.hook.voice_bounds = self._voice_bounds
         self.hook.start()
         threading.Thread(target=self._run_tray, daemon=True,
                          name="kolom-tray").start()
@@ -452,6 +470,10 @@ class KolomApp:
 
     def quit(self):
         save_settings(self.settings)
+        try:
+            self.voice_engine.cancel()
+        except Exception:
+            pass
         if self.hook:
             self.hook.stop()
         if self.tray:
@@ -476,6 +498,10 @@ class KolomApp:
                 "টপ বার দেখাও/লুকাও",
                 lambda icon, item: self.events.put(("topbar_toggle", None)),
                 checked=lambda item: bool(self.settings.get("topbar", True))),
+            pystray.MenuItem(
+                "ভয়েস টাইপিং (Ctrl+Alt+V)",
+                lambda icon, item: self.events.put(("voice_toggle", None)),
+                checked=lambda item: self.voice_engine.recording),
             pystray.MenuItem("লেআউট চার্ট",
                              lambda icon, item: self.events.put(("open", "chart"))),
             pystray.MenuItem("কনভার্টার (ইউনিকোড ↔ বিজয়)",
@@ -539,6 +565,24 @@ class KolomApp:
                     self.user_words.learn(payload)
                 elif kind == "mouse_click":
                     self._on_mouse_click(*payload)
+                elif kind == "voice_toggle":
+                    self._toggle_voice()
+                elif kind == "voice_cancel":
+                    self.voice_engine.cancel()
+                elif kind == "voice_partial":
+                    self._voice_partial(payload)
+                elif kind == "voice_final":
+                    self._voice_insert(payload)
+                elif kind == "voice_error":
+                    self._voice_notice(payload)
+                elif kind == "voice_stopped":
+                    self._voice_stopped(payload)
+                elif kind == "voice_dl_progress":
+                    self._voice_download_progress(payload)
+                elif kind == "voice_dl_done":
+                    self._voice_download_done(payload)
+                elif kind == "voice_dl_error":
+                    self._voice_download_error(payload)
                 elif kind == "update_check":
                     self._start_update_check(manual=payload)
                 elif kind == "update_found":
@@ -825,6 +869,16 @@ class KolomApp:
         tk.Frame(bar, bg=BORDER, width=1, height=16).pack(
             side="left", padx=(0, 4))
 
+        self._mic_btn = tk.Button(
+            bar, text="🎙", font=("Segoe UI Emoji", 10), relief="flat",
+            bd=0, padx=5, pady=0, takefocus=0, cursor="hand2", bg=BAR_BG,
+            fg=BAR_MUTED, activebackground=BAR_HOVER,
+            activeforeground=RED, command=self._toggle_voice)
+        self._mic_btn.pack(side="left", padx=1)
+        self._mic_btn.bind(
+            "<Enter>", lambda e: self._mic_btn.configure(bg=BAR_HOVER))
+        self._mic_btn.bind(
+            "<Leave>", lambda e: self._refresh_mic_btn())
         symbols = (("⇄", "converter"), ("⌨", "chart"), ("⚙", "settings"))
         for symbol, action in symbols:
             btn = tk.Button(bar, text=symbol, font=("Segoe UI Symbol", 10),
@@ -885,6 +939,7 @@ class KolomApp:
                     fg=_hex(MODE_COLORS[self.controller.mode]))
                 self._dropdown_btn.configure(
                     text=TOPBAR_LABELS[self.controller.mode], fg=INK)
+                self._refresh_mic_btn()
                 self._topbar_size()
             except Exception:
                 pass
@@ -1092,6 +1147,277 @@ class KolomApp:
         except Exception:
             pass
 
+    # -- voice typing ---------------------------------------------------------
+    def _refresh_mic_btn(self):
+        if self._mic_btn is None:
+            return
+        try:
+            if self.voice_engine.recording:
+                self._mic_btn.configure(fg="white", bg=RED,
+                                        activebackground=RED)
+            else:
+                self._mic_btn.configure(fg=BAR_MUTED, bg=BAR_BG,
+                                        activebackground=BAR_HOVER)
+        except Exception:
+            pass
+
+    def _voice_notice(self, text):
+        from tkinter import messagebox
+        messagebox.showwarning(APP_NAME_BN, text)
+
+    def _toggle_voice(self):
+        if self.voice_engine.recording:
+            self.voice_engine.stop()
+            return
+        if self.voice_engine.state != "idle" or self._voice_download_busy:
+            return
+        if not self.settings.get("voice_enabled", True):
+            self._voice_notice("ভয়েস টাইপিং সেটিংস থেকে বন্ধ করা আছে।")
+            return
+        ok, reason = voice.voice_available()
+        if not ok:
+            self._voice_notice(reason)
+            return
+        if not voice.model_ready():
+            from tkinter import messagebox
+            size_mb = round(voice.MODEL_SIZE_BYTES / 1048576)
+            if not messagebox.askyesno(
+                    APP_NAME_BN,
+                    "বাংলা ভয়েস টাইপিংয়ের জন্য প্রথমবার একটি মডেল "
+                    f"ডাউনলোড করতে হবে (প্রায় {size_mb} MB, একবারই)।\n\n"
+                    "ডাউনলোডের পর ভয়েস টাইপিং সম্পূর্ণ অফলাইনে চলবে — "
+                    "আপনার অডিও PC-র বাইরে যাবে না।\n\n"
+                    "এখন ডাউনলোড করবেন?"):
+                return
+            self._start_voice_download(then_start=True)
+            return
+        self._start_voice()
+
+    def _start_voice(self):
+        self._voice_formatter.reset()
+        if self.voice_engine.start(voice.model_dir()):
+            self.controller.voice_recording = True
+            self._voice_started = time.time()
+            self._show_suggestions([])
+            self._show_voice_pill()
+            self._refresh_mic_btn()
+            self._refresh_tray()
+            self._voice_tick()
+
+    def _voice_stopped(self, reason):
+        self.controller.voice_recording = False
+        if self._voice_after:
+            try:
+                self.root.after_cancel(self._voice_after)
+            except Exception:
+                pass
+            self._voice_after = None
+        if self._voice_pill is not None and self._voice_pill.winfo_exists():
+            self._voice_pill.withdraw()
+        self._refresh_mic_btn()
+        self._refresh_tray()
+        self._refresh_voice_settings()
+
+    def _voice_bounds(self):
+        pill = self._voice_pill
+        if pill is None or not pill.winfo_exists() \
+                or not pill.winfo_viewable():
+            return None
+        x, y = pill.winfo_x(), pill.winfo_y()
+        return (x, y, x + pill.winfo_width(), y + pill.winfo_height())
+
+    def _show_voice_pill(self):
+        tk = self.tk
+        if self._voice_pill is not None and self._voice_pill.winfo_exists():
+            self._voice_pill.destroy()
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        canvas, card, wid = self._shell(win)
+        top = tk.Frame(card, bg=CARD)
+        top.pack(fill="x", padx=6, pady=(4, 0))
+        win._dot = tk.Label(top, text="●", font=self._f(11), fg=RED, bg=CARD)
+        win._dot.pack(side="left", padx=(2, 6))
+        tk.Label(top, text="শুনছি… বাংলায় বলুন", font=self._f(10, True),
+                 fg=INK, bg=CARD).pack(side="left")
+        win._timer = tk.Label(top, text="0:00", font=("Consolas", 9, "bold"),
+                              fg=MUTED, bg=CARD)
+        win._timer.pack(side="left", padx=(10, 0))
+        win._level = tk.Canvas(top, width=46, height=14, bg=CARD,
+                               highlightthickness=0, bd=0)
+        win._level.pack(side="left", padx=(10, 0))
+        win._bars = [win._level.create_rectangle(
+            2 + i * 9, 12, 7 + i * 9, 13, fill=BORDER, outline="")
+            for i in range(5)]
+        stop = tk.Button(top, text="■ থামান", font=self._f(9, True),
+                         relief="flat", bd=0, padx=10, pady=3, takefocus=0,
+                         cursor="hand2", bg=RED, fg="white",
+                         activebackground="#B91C1C", activeforeground="white",
+                         command=lambda: self.voice_engine.stop())
+        stop.pack(side="right", padx=(14, 2))
+        win._partial = tk.Label(card, text="", font=self._f(12), fg=GREEN,
+                                bg=SOFT, anchor="w", justify="left",
+                                wraplength=430, padx=10, pady=6)
+        win._partial.pack(fill="x", padx=6, pady=(6, 2))
+        tk.Label(card, text="দাঁড়ি · কমা · প্রশ্ন চিহ্ন · নতুন লাইন বললেই "
+                            "যতিচিহ্ন বসবে · Esc বাতিল",
+                 font=self._f(8), fg=MUTED, bg=CARD, anchor="w",
+                 padx=8, pady=2).pack(fill="x")
+        width, height = self._finish_shell(canvas, card, wid, 14, 8, 8)
+        win._size = (width, height)
+        win._canvas, win._card, win._wid = canvas, card, wid
+        self._voice_pill = win
+        self._position_voice_pill()
+        self._make_no_activate(win)
+        win.deiconify()
+        win.lift()
+
+    def _position_voice_pill(self):
+        win = self._voice_pill
+        if win is None or not win.winfo_exists():
+            return
+        width, height = win._size
+        if self._topbar is not None and self._topbar.winfo_exists() \
+                and self._topbar.winfo_viewable():
+            x = self._topbar.winfo_x() + self._topbar.winfo_width() - width
+            y = self._topbar.winfo_y() + self._topbar.winfo_height() + 8
+        else:
+            x = max(0, (win.winfo_screenwidth() - width) // 2)
+            y = 56
+        x = max(0, min(x, win.winfo_screenwidth() - width - 4))
+        y = max(0, min(y, win.winfo_screenheight() - height - 4))
+        win.geometry(f"{width}x{height}+{x}+{y}")
+
+    def _voice_tick(self):
+        """Pulse the red dot, update timer + level bars (UI thread)."""
+        win = self._voice_pill
+        if not self.voice_engine.recording or win is None \
+                or not win.winfo_exists():
+            return
+        elapsed = int(time.time() - self._voice_started)
+        win._timer.configure(text=f"{elapsed // 60}:{elapsed % 60:02d}")
+        win._dot.configure(fg=RED if elapsed % 2 == 0 else "#FCA5A5")
+        level = self.voice_engine.level
+        for i, bar in enumerate(win._bars):
+            active = level * 5 > i
+            win._level.itemconfigure(bar, fill=GREEN if active else BORDER)
+            top = 12 - (3 + i * 2) if active else 12
+            win._level.coords(bar, 2 + i * 9, top, 7 + i * 9, 13)
+        self._voice_after = self.root.after(150, self._voice_tick)
+
+    def _voice_partial(self, text):
+        win = self._voice_pill
+        if win is not None and win.winfo_exists():
+            win._partial.configure(text=text or "…")
+            # Partial text can grow the pill: re-fit + keep position.
+            try:
+                win._canvas.delete("pill")
+                width, height = self._finish_shell(
+                    win._canvas, win._card, win._wid, 14, 8, 8)
+                win._size = (width, height)
+                self._position_voice_pill()
+            except Exception:
+                pass
+
+    def _voice_insert(self, raw_text):
+        """Final ASR segment -> insert at caret in the current mode's
+        encoding, through the same output queue as typed text."""
+        insert = self._voice_formatter.format(raw_text)
+        if not insert:
+            return
+        encoded = voice.encode_for_mode(insert, self.controller.mode)
+        self.controller.reset_buffer()
+        self._show_suggestions([])
+        self._last_voice_insert = encoded
+        if self.hook is None:
+            return
+        jobs = []
+        text = []
+        for ch in encoded:
+            if ch == "\n":
+                if text:
+                    jobs.append(("text", "".join(text)))
+                    text = []
+                jobs.append(("key", 0x0D))   # VK_RETURN
+            else:
+                text.append(ch)
+        if text:
+            jobs.append(("text", "".join(text)))
+        self.hook.enqueue({"jobs": [("sequence", jobs)]})
+
+    # -- voice model download ---------------------------------------------------
+    def _start_voice_download(self, then_start=False):
+        if self._voice_download_busy:
+            return
+        self._voice_download_busy = True
+        tk = self.tk
+        win = tk.Toplevel(self.root)
+        win.title(APP_NAME_BN)
+        win.configure(bg=BG)
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        tk.Label(win, text="ভয়েস মডেল ডাউনলোড হচ্ছে (প্রায় ৮৩ MB)…",
+                 font=self._f(11, True), fg=INK, bg=BG).pack(
+            padx=28, pady=(20, 8))
+        bar = tk.Canvas(win, width=300, height=10, bg=BORDER,
+                        highlightthickness=0, bd=0)
+        bar.pack(padx=28)
+        win._fill = bar.create_rectangle(0, 0, 0, 10, fill=GREEN, outline="")
+        win._bar = bar
+        win._pct = tk.Label(win, text="0%", font=self._f(9), fg=MUTED, bg=BG)
+        win._pct.pack(pady=(8, 18))
+        self._voice_download_win = win
+        win.update_idletasks()
+        x = (win.winfo_screenwidth() - win.winfo_reqwidth()) // 2
+        y = (win.winfo_screenheight() - win.winfo_reqheight()) // 3
+        win.geometry(f"+{x}+{y}")
+        win.protocol("WM_DELETE_WINDOW", lambda: None)
+
+        def work():
+            try:
+                voice.download_model(progress=lambda p: self.events.put(
+                    ("voice_dl_progress", p)))
+                self.events.put(("voice_dl_done", then_start))
+            except voice.VoiceError as exc:
+                self.events.put(("voice_dl_error", str(exc)))
+            except Exception:
+                self.events.put(("voice_dl_error",
+                                 "মডেল ডাউনলোড ব্যর্থ হয়েছে।"))
+
+        threading.Thread(target=work, daemon=True,
+                         name="kolom-voice-download").start()
+
+    def _voice_download_progress(self, percent):
+        win = self._voice_download_win
+        if win is not None and win.winfo_exists():
+            win._bar.coords(win._fill, 0, 0, 3 * percent, 10)
+            win._pct.configure(text=f"{percent}%")
+
+    def _voice_download_done(self, then_start):
+        self._voice_download_busy = False
+        if self._voice_download_win is not None \
+                and self._voice_download_win.winfo_exists():
+            self._voice_download_win.destroy()
+        self._voice_download_win = None
+        self._refresh_voice_settings()
+        if then_start:
+            self._start_voice()
+
+    def _voice_download_error(self, message):
+        self._voice_download_busy = False
+        if self._voice_download_win is not None \
+                and self._voice_download_win.winfo_exists():
+            self._voice_download_win.destroy()
+        self._voice_download_win = None
+        self._refresh_voice_settings()
+        self._voice_notice(message)
+
+    def _refresh_voice_settings(self):
+        win = self._windows.get("settings")
+        if win is not None and win.winfo_exists() \
+                and hasattr(win, "_refresh_voice"):
+            win._refresh_voice()
+
     # -- windows ----------------------------------------------------------------
     def _open_window(self, name):
         win = self._windows.get(name)
@@ -1272,6 +1598,61 @@ class KolomApp:
                      lambda: self._start_update_check(manual=True)
                      ).pack(anchor="w", pady=(10, 0))
         win._refresh_switches = lambda: [r() for r in redraws]
+
+        # --- voice typing ------------------------------------------------------
+        self._section(frame, "ভয়েস টাইপিং",
+                      "বাংলায় বললেই লেখা উঠবে · Ctrl+Alt+V বা টপ বারের "
+                      "মাইক বোতাম")
+        outer, inner = self._card(frame, padx=16, pady=8)
+        outer.pack(fill="x")
+        voice_var = tk.BooleanVar(
+            value=self.settings.get("voice_enabled", True))
+
+        def toggle_voice_enabled():
+            self.settings["voice_enabled"] = voice_var.get()
+            save_settings(self.settings)
+            if not voice_var.get() and self.voice_engine.recording:
+                self.voice_engine.cancel()
+
+        redraws.append(self._switch_row(
+            inner, "ভয়েস টাইপিং",
+            "ইংরেজি মোডেও ভয়েসে বাংলা লেখা উঠবে",
+            voice_var, toggle_voice_enabled))
+        voice_status = tk.Label(inner, text="", font=self._f(10),
+                                fg=INK, bg=CARD, anchor="w")
+        voice_status.pack(fill="x", pady=(10, 2))
+        voice_btn_row = tk.Frame(inner, bg=CARD)
+        voice_btn_row.pack(fill="x", pady=(4, 6))
+        tk.Label(inner,
+                 text="গোপনীয়তা: অডিও আপনার PC-র বাইরে যায় না — মডেল "
+                      "ডাউনলোডের পর ভয়েস টাইপিং সম্পূর্ণ অফলাইন।\n"
+                      "কমান্ড: দাঁড়ি (।) · কমা (,) · প্রশ্ন চিহ্ন (?) · "
+                      "নতুন লাইন · নতুন অনুচ্ছেদ। Esc দিলে বাতিল।",
+                 font=self._f(9), fg=MUTED, bg=CARD, wraplength=480,
+                 justify="left").pack(anchor="w", pady=(2, 8))
+
+        def refresh_voice():
+            for widget in voice_btn_row.winfo_children():
+                widget.destroy()
+            if voice.model_ready():
+                voice_status.configure(
+                    text="মডেল: প্রস্তুত ✓ (অফলাইনে চলবে)", fg=GREEN)
+                self._button(
+                    voice_btn_row, "মডেল মুছুন",
+                    lambda: (voice.delete_model(), refresh_voice())
+                    ).pack(side="left")
+            else:
+                size_mb = round(voice.MODEL_SIZE_BYTES / 1048576)
+                voice_status.configure(
+                    text=f"মডেল: ডাউনলোড হয়নি (প্রথমবার প্রায় {size_mb} MB)",
+                    fg=AMBER_TEXT)
+                self._button(
+                    voice_btn_row, "মডেল ডাউনলোড করুন",
+                    lambda: self._start_voice_download(then_start=False),
+                    primary=True).pack(side="left")
+
+        win._refresh_voice = refresh_voice
+        refresh_voice()
 
         # --- shortcuts ---------------------------------------------------------
         self._section(frame, "শর্টকাট")

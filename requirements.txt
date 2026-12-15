@@ -1,2 +1,7 @@
 pystray>=0.19
 Pillow>=10.0
+# Voice typing (v1.6.0): offline streaming Bangla ASR.
+# The app still runs with voice disabled if these fail to load.
+sherpa-onnx>=1.10
+sounddevice>=0.4.6
+numpy>=1.26

@@ -198,16 +198,20 @@ class HookService:
     """
 
     def __init__(self, controller, on_mode_change, on_error=None,
-                 on_suggestions=None, on_commit=None, on_mouse_click=None):
+                 on_suggestions=None, on_commit=None, on_mouse_click=None,
+                 on_voice_toggle=None, on_voice_cancel=None):
         self.controller = controller
         self.on_mode_change = on_mode_change
         self.on_error = on_error
         self.on_suggestions = on_suggestions
         self.on_commit = on_commit
         self.on_mouse_click = on_mouse_click
+        self.on_voice_toggle = on_voice_toggle
+        self.on_voice_cancel = on_voice_cancel
         # App sets this: callable() -> (x1, y1, x2, y2) | None.
         # Clicks inside (suggestion pill) must not reset composition.
         self.suggestion_bounds = None
+        self.voice_bounds = None   # recording pill (stop button clicks)
         self.hook_ok = None  # None = not tried yet, True/False after start
         self.jobs = queue.Queue()
         self._suppressed_down = set()
@@ -260,7 +264,9 @@ class HookService:
                     except Exception:
                         decision = {"suppress": False, "jobs": [],
                                     "mode": None, "suggestions": [],
-                                    "committed": None}
+                                    "committed": None,
+                                    "voice_toggle": False,
+                                    "voice_cancel": False}
                     for job in decision["jobs"]:
                         self.jobs.put(job)
                     if decision.get("committed") and self.on_commit:
@@ -269,6 +275,10 @@ class HookService:
                         self.on_suggestions(decision.get("suggestions") or [])
                     if decision["mode"]:
                         self.on_mode_change(decision["mode"])
+                    if decision.get("voice_toggle") and self.on_voice_toggle:
+                        self.on_voice_toggle()
+                    if decision.get("voice_cancel") and self.on_voice_cancel:
+                        self.on_voice_cancel()
                     if decision["suppress"]:
                         self._suppressed_down.add(vk)
                         return 1
@@ -284,15 +294,19 @@ class HookService:
             info = ctypes.cast(
                 l_param, ctypes.POINTER(MOUSEHOOKSTRUCT)).contents
             x, y = info.pt.x, info.pt.y
-            bounds = None
-            if self.suggestion_bounds is not None:
+            inside_pill = False
+            for bounds_fn in (self.suggestion_bounds, self.voice_bounds):
+                if bounds_fn is None:
+                    continue
                 try:
-                    bounds = self.suggestion_bounds()
+                    bounds = bounds_fn()
                 except Exception:
                     bounds = None
-            inside_pill = (bounds is not None
-                           and bounds[0] <= x <= bounds[2]
-                           and bounds[1] <= y <= bounds[3])
+                if (bounds is not None
+                        and bounds[0] <= x <= bounds[2]
+                        and bounds[1] <= y <= bounds[3]):
+                    inside_pill = True
+                    break
             if not inside_pill:
                 # Clicking elsewhere commits whatever was being composed.
                 self.controller.reset_buffer()

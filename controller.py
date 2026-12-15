@@ -11,6 +11,8 @@ A decision is a dict:
     mode:     str or None     new mode if a mode switch happened
     suggestions: list[str]    word suggestions to show now (may be [])
     committed:   str or None  Bangla word just committed (for learning)
+    voice_toggle: bool        Ctrl+Alt+V pressed (start/stop dictation)
+    voice_cancel: bool        Esc pressed while dictating (discard)
 """
 
 from engine import CompositionEngine, MODES, BANGLA_MODES
@@ -95,7 +97,8 @@ def vk_to_token(vk, shift, caps):
 
 def _pass():
     return {"suppress": False, "jobs": [], "mode": None,
-            "suggestions": [], "committed": None}
+            "suggestions": [], "committed": None,
+            "voice_toggle": False, "voice_cancel": False}
 
 
 class KeyboardController:
@@ -115,6 +118,7 @@ class KeyboardController:
         self.suggestions_enabled = suggestions_enabled
         self.current_suggestions = []
         self._suggestions_dismissed = False
+        self.voice_recording = False   # app sets this while dictating
 
     # -- mode switching ---------------------------------------------------
     def set_mode(self, mode):
@@ -154,6 +158,7 @@ class KeyboardController:
     def _clear_suggestions(self):
         self.current_suggestions = []
         self._suggestions_dismissed = False
+        self.voice_recording = False   # app sets this while dictating
 
     def _update_suggestions(self):
         if (not self.suggestions_enabled or self.suggester is None
@@ -175,12 +180,16 @@ class KeyboardController:
         if diff is None:
             return None
         return {"suppress": True, "jobs": [_diff_job(diff)], "mode": None,
-                "suggestions": [], "committed": word}
+                "suggestions": [], "committed": word,
+                "voice_toggle": False, "voice_cancel": False}
 
-    def _decision(self, suppress, jobs, mode=None, committed=None):
+    def _decision(self, suppress, jobs, mode=None, committed=None,
+                  voice_toggle=False, voice_cancel=False):
         return {"suppress": suppress, "jobs": jobs, "mode": mode,
                 "suggestions": list(self.current_suggestions),
-                "committed": committed}
+                "committed": committed,
+                "voice_toggle": voice_toggle,
+                "voice_cancel": voice_cancel}
 
     # -- main entry ---------------------------------------------------------
     def handle_key(self, vk, shift=False, caps=False, ctrl=False, alt=False):
@@ -190,6 +199,12 @@ class KeyboardController:
         if ctrl and alt and vk in _MODE_KEYS:
             return self._decision(True, [],
                                   mode=self.set_mode(_MODE_KEYS[vk]))
+        # Voice typing toggle works in every mode (voice is Bangla).
+        if ctrl and alt and vk == ord("V"):
+            return self._decision(True, [], voice_toggle=True)
+        # Esc cancels dictation (before suggestion-dismiss handling).
+        if self.voice_recording and vk == VK_ESCAPE and not ctrl and not alt:
+            return self._decision(True, [], voice_cancel=True)
 
         if self.mode == "english":
             return _pass()
