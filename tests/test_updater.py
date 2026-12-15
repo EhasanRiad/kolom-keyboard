@@ -81,10 +81,25 @@ class UpdateHelperTests(unittest.TestCase):
         self.assertEqual(cmd[0], r"C:\Temp\KolomKeyboard-Setup.exe")
         for flag in ("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"):
             self.assertIn(flag, cmd)
-        self.assertIn(r'/LOG="C:\Logs\update-install.log"', cmd)
+        # v1.6.7: /LOG path carries NO embedded quotes.  The quoted
+        # form made Inno exit 1 instantly on Ehasan's PC (v1.6.5 ->
+        # v1.6.6, three attempts) without installing anything.
+        self.assertIn(r"/LOG=C:\Logs\update-install.log", cmd)
+        for arg in cmd:
+            self.assertNotIn('"', arg)
         self.assertNotIn("/CLOSEAPPLICATIONS", " ".join(cmd))
+        # Retry form: silent, no /LOG at all.
+        retry = updater.installer_command(
+            r"C:\Temp\KolomKeyboard-Setup.exe")
+        self.assertIn("/VERYSILENT", retry)
+        self.assertFalse(any(a.startswith("/LOG") for a in retry))
+        # Visible fallback: no silent flags whatsoever.
+        visible = updater.installer_command(
+            r"C:\Temp\KolomKeyboard-Setup.exe", silent=False)
+        self.assertEqual(visible, [r"C:\Temp\KolomKeyboard-Setup.exe"])
         bat = updater.installer_command("fake.bat", "i.log")
         self.assertEqual(bat[:3], ["cmd.exe", "/c", "fake.bat"])
+        self.assertIn("/LOG=i.log", bat)
 
     def test_wait_for_app_exit_polls_until_gone(self):
         calls = {"n": 0}
@@ -157,6 +172,84 @@ class UpdateHelperTests(unittest.TestCase):
                          "installer exit code 0", "relaunching",
                          "helper finished"):
                 self.assertIn(line, text)
+
+    def _run_helper_with_exit_codes(self, exit_codes):
+        """Run helper with a fake installer returning exit_codes in
+        order; returns (code, installer_cmds, relaunched, log_text)."""
+        with tempfile.TemporaryDirectory() as base:
+            inst_dir = os.path.join(base, "kolom-update-xyz")
+            os.makedirs(inst_dir)
+            installer = os.path.join(inst_dir, updater.ASSET_NAME)
+            with open(installer, "wb") as fh:
+                fh.write(b"x")
+            app_exe = os.path.join(base, "KolomKeyboard.exe")
+            with open(app_exe, "wb") as fh:
+                fh.write(b"x")
+            log = os.path.join(base, "update.log")
+            cmds, relaunched, events = [], [], []
+            codes = iter(exit_codes)
+
+            class Result:
+                def __init__(self, returncode):
+                    self.returncode = returncode
+
+            def runner(cmd):
+                cmds.append(cmd)
+                events.append("installer")
+                return Result(next(codes))
+
+            def popen(cmd, **kw):
+                relaunched.append(cmd)
+                events.append("popen")
+
+            code = updater.run_update_helper(
+                installer, app_exe, log,
+                os.path.join(base, "update-install.log"),
+                lister=lambda: [], runner=runner, popen=popen,
+                sleep=lambda s: None, platform="win32",
+                self_exe=os.path.join(base, "KolomKeyboardHelper.exe"))
+            with open(log, encoding="utf-8") as fh:
+                text = fh.read()
+            return code, cmds, relaunched, events, text, installer, app_exe
+
+    def test_helper_retries_silent_without_log(self):
+        # First silent attempt fails (exit 1, as on Ehasan's PC),
+        # retry without /LOG succeeds: no visible installer needed.
+        code, cmds, relaunched, events, text, installer, app_exe = \
+            self._run_helper_with_exit_codes([1, 0])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(cmds), 2)
+        self.assertTrue(any(a.startswith("/LOG=") for a in cmds[0]))
+        for arg in cmds[0]:
+            self.assertNotIn('"', arg)
+        self.assertIn("/VERYSILENT", cmds[1])
+        self.assertFalse(any(a.startswith("/LOG") for a in cmds[1]))
+        self.assertIn("retrying without /LOG", text)
+        self.assertIn("installer exit code 1", text)
+        self.assertIn("installer exit code 0", text)
+        self.assertIn([app_exe, "--background"], relaunched)
+
+    def test_helper_falls_back_to_visible_installer(self):
+        # Both silent attempts fail -> installer launched visibly with
+        # no silent flags, waited on, and only then the app relaunched.
+        code, cmds, relaunched, events, text, installer, app_exe = \
+            self._run_helper_with_exit_codes([1, 1, 0])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(cmds), 3)
+        self.assertEqual(cmds[2], [installer])
+        self.assertIn("launching installer visibly", text)
+        # Relaunch happens strictly after the visible installer ran.
+        self.assertEqual(events[:3], ["installer"] * 3)
+        self.assertIn([app_exe, "--background"], relaunched)
+
+    def test_helper_all_attempts_fail_relaunches_old_app(self):
+        code, cmds, relaunched, events, text, installer, app_exe = \
+            self._run_helper_with_exit_codes([1, 2, 3])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(cmds), 3)
+        self.assertIn("installer exit code 3", text)
+        self.assertIn([app_exe, "--background"], relaunched)
+        self.assertIn("helper finished", text)
 
     def test_launch_installer_handshake_success(self):
         calls = []
