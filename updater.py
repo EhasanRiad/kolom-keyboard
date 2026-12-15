@@ -418,10 +418,24 @@ def wait_for_app_exit(wait_seconds=HELPER_WAIT_SECONDS, lister=None,
         sleep(0.5)
 
 
-def installer_command(installer_path, install_log):
-    """Silent-install command; .bat/.cmd accepted (CI fake installer)."""
-    args = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
-            f'/LOG="{install_log}"']
+def installer_command(installer_path, install_log=None, silent=True):
+    """Installer command; .bat/.cmd accepted (CI fake installer).
+
+    silent=True: Inno silent install, with /LOG=<path> when install_log
+    is given.  The path must NOT carry embedded quotes: subprocess
+    passes list items as single arguments already, and Inno then sees
+    literal '"' characters in the log filename, cannot create it and
+    exits 1 instantly without installing (the v1.6.5 -> v1.6.6
+    failure on Ehasan's PC, three identical attempts in update.log).
+    silent=False: plain visible installer, no flags at all, so the
+    user can complete the install by hand.
+    """
+    if silent:
+        args = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+        if install_log:
+            args.append(f"/LOG={install_log}")
+    else:
+        args = []
     if os.path.splitext(installer_path)[1].lower() in (".bat", ".cmd"):
         return ["cmd.exe", "/c", installer_path] + args
     return [installer_path] + args
@@ -470,15 +484,43 @@ def run_update_helper(installer, app_exe, log_path, install_log,
             pass
     wait_for_app_exit(wait_seconds=wait_seconds, lister=lister,
                       sleep=sleep, clock=clock, log_path=log_path)
+    if install_log:
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(install_log)),
+                        exist_ok=True)
+        except Exception:
+            pass
+    # Resilience ladder, each attempt logged: silent with /LOG, then
+    # silent without /LOG (in case the log path is the problem), then
+    # the installer VISIBLY with no silent flags so the user can finish
+    # by hand.  Every attempt is waited on (subprocess.run), so the old
+    # app is only relaunched after the visible installer has closed --
+    # never while it is still open.
+    attempts = [
+        ("silent", installer_command(installer, install_log)),
+        ("silent without /LOG", installer_command(installer)),
+        ("visible", installer_command(installer, silent=False)),
+    ]
     exit_code = -1
-    try:
-        cmd = installer_command(installer, install_log)
-        _log_to(log_path, f"running installer: {cmd[0]}")
-        result = (runner or subprocess.run)(cmd)
-        exit_code = int(getattr(result, "returncode", 0))
-    except Exception as exc:
-        _log_to(log_path, f"installer failed to start: {exc}")
-    _log_to(log_path, f"installer exit code {exit_code}")
+    for index, (label, cmd) in enumerate(attempts):
+        if index == 1:
+            _log_to(log_path, "silent installer failed; "
+                              "retrying without /LOG")
+        elif index == 2:
+            _log_to(log_path, "silent installer retry failed; "
+                              "launching installer visibly so the "
+                              "user can complete it manually")
+        try:
+            _log_to(log_path, f"running installer ({label}): {cmd[0]}")
+            result = (runner or subprocess.run)(cmd)
+            exit_code = int(getattr(result, "returncode", 0))
+        except Exception as exc:
+            exit_code = -1
+            _log_to(log_path, f"installer ({label}) failed to "
+                              f"start: {exc}")
+        _log_to(log_path, f"installer exit code {exit_code}")
+        if exit_code == 0:
+            break
     (sleep or time.sleep)(1)
     if app_processes_running(lister=lister):
         _log_to(log_path, "app already relaunched (installer [Run])")
