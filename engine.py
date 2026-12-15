@@ -774,6 +774,33 @@ class CompositionEngine:
         """(rendered_segment, unicode_prefix) of the word being typed."""
         return current_segment(self.emitted, self.mode)
 
+    def current_word_raw_keys(self):
+        """Raw keystrokes typed for the current word segment.
+
+        Kontho shows these as suggestion row 1 even in Unicode mode
+        (typing r f v for পার shows "rfv").  The segment is the same
+        span current_word()/accept_word() use: tokens after the last
+        boundary, shrunk past leading punctuation until their
+        rendering is exactly the segment being replaced.  Backspace
+        pops tokens, so the raw string follows automatically; shift/
+        caps are already in the tokens as typed.
+        """
+        segment, prefix = self.current_word()
+        if not segment:
+            return ""
+        cut = len(self.tokens)
+        while cut > 0 and self.tokens[cut - 1] not in BOUNDARY_TOKENS:
+            cut -= 1
+        start = cut
+        while start < len(self.tokens):
+            if render_session(self.tokens[start:], self.mode) == segment:
+                return "".join(self.tokens[start:])
+            start += 1
+        # History no longer lines up with the screen (e.g. dropped
+        # after accept): re-derive keystrokes for Bijoy modes, else
+        # fall back to the Bangla prefix.
+        return "".join(tokens_for_word(prefix, self.mode))
+
     def accept_word(self, unicode_word):
         """Replace the current word with an accepted suggestion plus a
         trailing space; return (backspaces, insert) or None.

@@ -9,7 +9,13 @@ A decision is a dict:
     suppress: bool            swallow the physical key?
     jobs:     list of tuples  ("text", str) | ("backspace", n) | ("key", vk)
     mode:     str or None     new mode if a mode switch happened
-    suggestions: list[str]    word suggestions to show now (may be [])
+    suggestions: list[str]    popup rows to show now (may be []); row 1 is
+                              the raw English keystrokes typed for the word
+                              (Kontho shows "rfv" for পার even in Unicode
+                              mode), then up to 8 dictionary words in Bangla
+                              (ANSI-encoded in Bijoy ANSI mode), numbered
+                              1-9.  Accepting row 1 keeps the Bangla word.
+    suggestion_highlight: int highlighted row index (starts at row 2)
     committed:   str or None  Bangla word just committed (for learning)
     voice_toggle: bool        Ctrl+Alt+V pressed (start/stop dictation)
     voice_cancel: bool        Esc pressed while dictating (discard)
@@ -97,13 +103,15 @@ def vk_to_token(vk, shift, caps):
 
 def _pass():
     return {"suppress": False, "jobs": [], "mode": None,
-            "suggestions": [], "committed": None,
+            "suggestions": [], "suggestion_highlight": 0,
+            "committed": None,
             "voice_toggle": False, "voice_cancel": False}
 
 
 class KeyboardController:
     def __init__(self, mode="bijoy_unicode", enabled_modes=None,
-                 suggester=None, suggestions_enabled=True):
+                 suggester=None, suggestions_enabled=True,
+                 number_key_suggestions=True):
         # enabled_modes=None means all five (library/test default);
         # the app passes main 3 + whichever optional modes are on.
         self.enabled_modes = tuple(
@@ -116,7 +124,12 @@ class KeyboardController:
         self.last_bangla = mode if mode in BANGLA_MODES else "bijoy_unicode"
         self.suggester = suggester
         self.suggestions_enabled = suggestions_enabled
-        self.current_suggestions = []
+        # Kontho behaviour: while the popup is open, plain 1-9 picks
+        # that row.  Settings can turn it off to type digits normally.
+        self.number_key_suggestions = number_key_suggestions
+        self.current_suggestions = []   # internal Unicode rows
+        self._suggestion_raw_keys = ""  # row 1 display: typed keys
+        self.suggestion_highlight = 0
         self._suggestions_dismissed = False
         self.voice_recording = False   # app sets this while dictating
 
@@ -157,21 +170,88 @@ class KeyboardController:
     # -- word suggestions ---------------------------------------------------
     def _clear_suggestions(self):
         self.current_suggestions = []
+        self._suggestion_raw_keys = ""
+        self.suggestion_highlight = 0
         self._suggestions_dismissed = False
-        self.voice_recording = False   # app sets this while dictating
 
     def _update_suggestions(self):
         if (not self.suggestions_enabled or self.suggester is None
                 or self.mode == "english" or self._suggestions_dismissed):
             self.current_suggestions = []
+            self._suggestion_raw_keys = ""
+            self.suggestion_highlight = 0
             return self.current_suggestions
         _segment, prefix = self.engine.current_word()
-        self.current_suggestions = self.suggester.suggest(prefix)
+        words = self.suggester.suggest(prefix, limit=8) \
+            if len(prefix) >= 2 else []
+        if not words:
+            # No dictionary match: no popup (Enter/Tab/digits stay
+            # normal instead of being hijacked by an exact-only row).
+            self.current_suggestions = []
+            self._suggestion_raw_keys = ""
+            self.suggestion_highlight = 0
+            return self.current_suggestions
+        # Kontho-style rows: 1 = raw keystrokes typed ("rfv" for পার,
+        # shown in English even in Unicode mode; accepting it keeps
+        # the Bangla word), 2-9 = dictionary words.  When the typed
+        # word is itself a dictionary/learned word it leads the
+        # dictionary rows (video: 1. rfv, 2. পার highlighted).
+        if prefix not in words and (
+                prefix in getattr(self.suggester, "rank", {})
+                or prefix in getattr(self.suggester, "user_counts", {})):
+            words = [prefix] + words[:7]
+        # Internal row 1 = the Bangla word itself (accept keeps it);
+        # only its display is the raw keystrokes.
+        self.current_suggestions = [prefix] + list(words[:8])
+        self._suggestion_raw_keys = \
+            self.engine.current_word_raw_keys() or prefix
+        self.suggestion_highlight = \
+            1 if len(self.current_suggestions) > 1 else 0
         return self.current_suggestions
 
-    def accept_suggestion(self, index=0):
-        """Accept suggestion `index` (Tab / Alt+1..4 / click).
-        Returns a decision dict, or None if nothing to accept."""
+    def display_suggestions(self):
+        """Popup rows as shown, separate from internal Unicode rows.
+
+        Row 1 is the raw English keystrokes typed for the current
+        word in every mode (Kontho: "rfv" for পার even in Unicode
+        mode; Phonetic "amar"; ANSI likewise the typed keys, not
+        the SutonnyMJ glyphs).  Rows 2-9 are dictionary words in
+        Bangla, ANSI-encoded in Bijoy ANSI mode.  Internal rows
+        stay Unicode, so accept/learning are unchanged."""
+        if not self.current_suggestions:
+            return []
+        rows = [self._suggestion_raw_keys or self.current_suggestions[0]]
+        rest = self.current_suggestions[1:]
+        if self.mode == "bijoy_ansi":
+            from converter import unicode_to_bijoy
+            rows.extend(unicode_to_bijoy(w) for w in rest)
+        else:
+            rows.extend(rest)
+        return rows
+
+    # Name used in the v1.6.4 row-1 display spec.
+    suggestion_display = display_suggestions
+
+    def set_suggestion_highlight(self, index):
+        """Mouse hover: move the highlight.  True if it changed."""
+        if 0 <= index < len(self.current_suggestions) \
+                and index != self.suggestion_highlight:
+            self.suggestion_highlight = index
+            return True
+        return False
+
+    def move_suggestion_highlight(self, delta):
+        if self.current_suggestions:
+            self.suggestion_highlight = (
+                self.suggestion_highlight + delta) \
+                % len(self.current_suggestions)
+        return self.suggestion_highlight
+
+    def accept_suggestion(self, index=None):
+        """Accept row `index` (None = highlighted row; Tab/Enter,
+        1-9, Alt+1..9, click).  Returns a decision dict, or None."""
+        if index is None:
+            index = self.suggestion_highlight
         if not (0 <= index < len(self.current_suggestions)):
             return None
         word = self.current_suggestions[index]
@@ -180,13 +260,15 @@ class KeyboardController:
         if diff is None:
             return None
         return {"suppress": True, "jobs": [_diff_job(diff)], "mode": None,
-                "suggestions": [], "committed": word,
+                "suggestions": [], "suggestion_highlight": 0,
+                "committed": word,
                 "voice_toggle": False, "voice_cancel": False}
 
     def _decision(self, suppress, jobs, mode=None, committed=None,
                   voice_toggle=False, voice_cancel=False):
         return {"suppress": suppress, "jobs": jobs, "mode": mode,
-                "suggestions": list(self.current_suggestions),
+                "suggestions": self.display_suggestions(),
+                "suggestion_highlight": self.suggestion_highlight,
                 "committed": committed,
                 "voice_toggle": voice_toggle,
                 "voice_cancel": voice_cancel}
@@ -209,18 +291,32 @@ class KeyboardController:
         if self.mode == "english":
             return _pass()
 
-        # Suggestion accept/dismiss keys, only while suggestions show.
+        # Suggestion keys, only while the popup shows (Kontho-style).
         if self.current_suggestions and not ctrl:
-            if vk == VK_TAB and not alt and not shift:
-                accepted = self.accept_suggestion(0)
+            if vk in (VK_UP, VK_DOWN) and not alt and not shift:
+                self.move_suggestion_highlight(
+                    -1 if vk == VK_UP else 1)
+                return self._decision(True, [])
+            if vk in (VK_TAB, VK_RETURN) and not alt and not shift:
+                accepted = self.accept_suggestion()
                 if accepted is not None:
                     return accepted
-            if alt and ord("1") <= vk <= ord("4"):
-                accepted = self.accept_suggestion(vk - ord("1"))
-                if accepted is not None:
-                    return accepted
+            digit = None
+            if ord("1") <= vk <= ord("9"):
+                digit = vk - ord("1")
+            elif 0x61 <= vk <= 0x69:            # numpad 1-9
+                digit = vk - 0x61
+            if digit is not None and digit < len(self.current_suggestions):
+                # Alt+1..9 always; plain 1-9 only when the settings
+                # toggle is on (word is >=2 chars by construction).
+                if alt or (self.number_key_suggestions and not shift):
+                    accepted = self.accept_suggestion(digit)
+                    if accepted is not None:
+                        return accepted
             if vk == VK_ESCAPE and not alt:
                 self.current_suggestions = []
+                self._suggestion_raw_keys = ""
+                self.suggestion_highlight = 0
                 self._suggestions_dismissed = True
                 return self._decision(True, [])
 
@@ -259,6 +355,7 @@ class KeyboardController:
         if token is None:
             return _pass()
 
+        self._suggestions_dismissed = False   # typing reopens popup
         diff = self.engine.feed(token)
         self._update_suggestions()
         return self._decision(True, [_diff_job(diff)])

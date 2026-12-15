@@ -166,7 +166,8 @@ def load_settings():
     defaults = {"mode": "bijoy_unicode", "indicator": True,
                 "topbar": True, "topbar_x": None, "topbar_y": None,
                 "probhat_enabled": False, "phonetic_enabled": False,
-                "suggestions_enabled": True, "voice_enabled": True,
+                "suggestions_enabled": True,
+                "suggestion_number_keys": True, "voice_enabled": True,
                 "auto_update": True, "skipped_version": "",
                 "last_update_check": 0}
     try:
@@ -271,7 +272,9 @@ class KolomApp:
             enabled_modes=self._enabled_modes(),
             suggester=self.suggester,
             suggestions_enabled=self.settings.get(
-                "suggestions_enabled", True))
+                "suggestions_enabled", True),
+            number_key_suggestions=self.settings.get(
+                "suggestion_number_keys", True))
         self.events = queue.Queue()
         self.root = tk.Tk()
         self.root.withdraw()
@@ -291,6 +294,7 @@ class KolomApp:
         self._mode_dot = None
         self._dropdown = None
         self._suggestion_pill = None
+        self._suggestion_rows = []
         self._last_click = None
         self._update_win = None
         self._update_busy = False
@@ -479,8 +483,8 @@ class KolomApp:
             self.controller,
             on_mode_change=lambda mode: self.events.put(("mode", mode)),
             on_error=lambda msg: self.events.put(("error", msg)),
-            on_suggestions=lambda words: self.events.put(
-                ("suggestions", words)),
+            on_suggestions=lambda words, highlight=0: self.events.put(
+                ("suggestions", (words, highlight))),
             on_commit=lambda word: self.events.put(("commit", word)),
             on_mouse_click=lambda x, y: self.events.put(
                 ("mouse_click", (x, y))),
@@ -614,7 +618,9 @@ class KolomApp:
                     self._set_topbar_visible(
                         not self.settings.get("topbar", True))
                 elif kind == "suggestions":
-                    self._show_suggestions(payload)
+                    words, highlight = payload \
+                        if isinstance(payload, tuple) else (payload, 0)
+                    self._show_suggestions(words, highlight)
                 elif kind == "commit":
                     self.user_words.learn(payload)
                 elif kind == "mouse_click":
@@ -1084,14 +1090,18 @@ class KolomApp:
         x, y = pill.winfo_x(), pill.winfo_y()
         return (x, y, x + pill.winfo_width(), y + pill.winfo_height())
 
-    SUGGESTION_KEYS = ("Tab", "Alt 2", "Alt 3", "Alt 4")
-
-    def _show_suggestions(self, words):
+    def _show_suggestions(self, words, highlight=0):
+        """Kontho-style numbered popup (সাদা খাতা theme): row 1 is
+        the raw English keystrokes typed ("rfv" for পার, even in
+        Unicode mode), rows 2-9 dictionary words, highlighted
+        row in deep-green tint.  Hover moves the highlight, click
+        accepts; the window never takes focus (no-activate)."""
         tk = self.tk
         if not words:
             if self._suggestion_pill is not None \
                     and self._suggestion_pill.winfo_exists():
                 self._suggestion_pill.withdraw()
+            self._suggestion_rows = []
             return
         if self._suggestion_pill is not None \
                 and self._suggestion_pill.winfo_exists():
@@ -1100,37 +1110,52 @@ class KolomApp:
         win.overrideredirect(True)
         win.attributes("-topmost", True)
         canvas, card, wid = self._shell(win)
-        for index, word in enumerate(words[:4]):
-            first = index == 0
-            bg = GREEN if first else CARD
-            fg = "white" if first else INK
-            hover = GREEN_DARK if first else BAR_HOVER
-            row = tk.Frame(card, bg=bg, cursor="hand2")
-            row.pack(fill="x", pady=1)
-            label = tk.Label(row, text=word, font=self._f(11, first),
-                             fg=fg, bg=bg, anchor="w", padx=10, pady=5)
+        # ANSI dictionary rows are SutonnyMJ-encoded text; use that
+        # font if the PC has it.  Row 1 is raw Latin keystrokes and
+        # must stay in the normal font or SutonnyMJ would render it
+        # as Bangla glyphs instead of English.
+        ansi = self.controller.mode == "bijoy_ansi"
+        rows = []
+
+        def paint(active):
+            for i, (row, num, label) in enumerate(rows):
+                bg = SOFT if i == active else CARD
+                row.configure(bg=bg)
+                num.configure(bg=bg,
+                              fg=GREEN if i == active else BAR_MUTED)
+                label.configure(
+                    bg=bg, fg=INK,
+                    font=("SutonnyMJ", 12,
+                          "bold" if i == active else "normal")
+                    if ansi and i > 0 else self._f(11, i == active))
+
+        for index, word in enumerate(words[:9]):
+            row = tk.Frame(card, bg=CARD, cursor="hand2", height=26)
+            row.pack(fill="x")
+            row.pack_propagate(False)
+            num = tk.Label(row, text=f"{index + 1}.",
+                           font=("Consolas", 9, "bold"), fg=BAR_MUTED,
+                           bg=CARD, width=3, anchor="e")
+            num.pack(side="left", padx=(6, 2))
+            label = tk.Label(row, text=word, font=self._f(11), fg=INK,
+                             bg=CARD, anchor="w", padx=4)
             label.pack(side="left", fill="x", expand=True)
-            cap = tk.Label(
-                row, text=self.SUGGESTION_KEYS[index],
-                font=("Consolas", 8, "bold"),
-                fg="white" if first else BAR_MUTED,
-                bg=GREEN_DARK if first else "#FAF8F2", padx=4,
-                highlightthickness=1,
-                highlightbackground=GREEN if first else "#D9D4C5")
-            cap.pack(side="right", padx=(18, 8))
-            parts = (row, label, cap)
-            for widget in parts:
+            rows.append((row, num, label))
+            for widget in (row, num, label):
                 widget.bind("<Button-1>", (lambda i: lambda e:
                             self._accept_suggestion(i))(index))
-                if not first:
-                    widget.bind("<Enter>", lambda e, p=parts, h=hover:
-                                p[0].configure(bg=h) or p[1].configure(bg=h))
-                    widget.bind("<Leave>", lambda e, p=parts:
-                                p[0].configure(bg=CARD) or p[1].configure(bg=CARD))
-        tk.Frame(card, bg=BORDER, height=1).pack(fill="x", pady=(4, 0))
-        tk.Label(card, text="Esc লুকান", font=self._f(8), fg=MUTED,
-                 bg=CARD, anchor="w", padx=10, pady=3).pack(fill="x")
-        width, height = self._finish_shell(canvas, card, wid, 12, 6, 6)
+                widget.bind("<Enter>", (lambda i: lambda e:
+                            (self.controller.set_suggestion_highlight(i),
+                             paint(i)))(index))
+        self._suggestion_rows = rows
+        paint(max(0, min(highlight, len(rows) - 1)))
+        tk.Frame(card, bg=BORDER, height=1).pack(fill="x", pady=(3, 0))
+        tk.Label(card, text="↑↓ বাছাই · Tab/Enter বসান · Esc লুকান",
+                 font=self._f(8), fg=MUTED, bg=CARD, anchor="w",
+                 padx=10, pady=3).pack(fill="x")
+        width, height = self._finish_shell(canvas, card, wid, 10, 4, 4)
+        width = max(width, 190)     # min width fits longest word
+        canvas.configure(width=width)
         win.geometry(f"{width}x{height}")
         screen_w, screen_h = win.winfo_screenwidth(), win.winfo_screenheight()
         pos = None
@@ -1645,6 +1670,8 @@ class KolomApp:
             value=self.settings.get("phonetic_enabled", False))
         suggestions_var = tk.BooleanVar(
             value=self.settings.get("suggestions_enabled", True))
+        number_keys_var = tk.BooleanVar(
+            value=self.settings.get("suggestion_number_keys", True))
         topbar_var = tk.BooleanVar(value=self.settings.get("topbar", True))
         win._topbar_var = topbar_var
         indicator_var = tk.BooleanVar(
@@ -1679,6 +1706,13 @@ class KolomApp:
                 self.controller.current_suggestions = []
                 self._show_suggestions([])
 
+        def toggle_number_keys():
+            self.settings["suggestion_number_keys"] = \
+                number_keys_var.get()
+            save_settings(self.settings)
+            self.controller.number_key_suggestions = \
+                number_keys_var.get()
+
         autoupd_var = tk.BooleanVar(
             value=self.settings.get("auto_update", True))
 
@@ -1694,8 +1728,13 @@ class KolomApp:
                              "টপ বারের ড্রপডাউনে যোগ করুন", phonetic_var,
                              toggle_optional),
             self._switch_row(inner, "শব্দ সাজেশন",
-                             "লেখার সময় অটোমেটিক · Tab দিয়ে বসান",
+                             "কণ্ঠ-স্টাইল ১–৯ তালিকা · ↑↓ বাছাই, "
+                             "Tab/Enter বসান",
                              suggestions_var, toggle_suggestions),
+            self._switch_row(inner, "সংখ্যা কী দিয়ে সাজেশন",
+                             "পপআপ খোলা থাকলে 1–9 চাপলেই ওই শব্দ "
+                             "বসবে (বন্ধ থাকলে সংখ্যা টাইপ হবে)",
+                             number_keys_var, toggle_number_keys),
             self._switch_row(inner, "টপ বার",
                              "স্ক্রিনের উপরে ভাসমান মোড বার", topbar_var,
                              lambda: self._set_topbar_visible(

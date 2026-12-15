@@ -116,7 +116,7 @@ class SuggestionEngine:
         self.sorted_words = sorted(self.words)  # for bisect prefix scan
         self.user_counts = user_counts if user_counts is not None else {}
 
-    def suggest(self, prefix, limit=4):
+    def suggest(self, prefix, limit=8):
         prefix = normalize(prefix)
         if len(prefix) < 2:
             return []

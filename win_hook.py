@@ -264,6 +264,7 @@ class HookService:
                     except Exception:
                         decision = {"suppress": False, "jobs": [],
                                     "mode": None, "suggestions": [],
+                                    "suggestion_highlight": 0,
                                     "committed": None,
                                     "voice_toggle": False,
                                     "voice_cancel": False}
@@ -272,7 +273,9 @@ class HookService:
                     if decision.get("committed") and self.on_commit:
                         self.on_commit(decision["committed"])
                     if self.on_suggestions is not None:
-                        self.on_suggestions(decision.get("suggestions") or [])
+                        self.on_suggestions(
+                            decision.get("suggestions") or [],
+                            decision.get("suggestion_highlight", 0))
                     if decision["mode"]:
                         self.on_mode_change(decision["mode"])
                     if decision.get("voice_toggle") and self.on_voice_toggle:

@@ -2,6 +2,38 @@
 # Source: FrequencyWords bn_50k (OpenSubtitles corpus) by hermitdave,
 # https://github.com/hermitdave/FrequencyWords -- CC BY-SA 4.0.
 # Filtered to Bengali words; small curated education supplement added.
+# v1.6.4: commerce/chat supplement boosted to the top so
+# shop/chat words (পারফিউম, অর্ডার, বিকাশ...) suggest early.
+পারফিউম
+অর্ডার
+ডেলিভারি
+ক্যাশ
+পেমেন্ট
+পার্সেল
+কুরিয়ার
+বিকাশ
+নগদ
+রকেট
+ইনবক্স
+মেসেজ
+প্রাইস
+ডিসকাউন্ট
+অফার
+স্টক
+প্রোডাক্ট
+কাস্টমার
+অনলাইন
+চার্জ
+ঠিকানা
+মোবাইল
+নাম্বার
+স্ক্রিনশট
+কনফার্ম
+বুকিং
+সার্ভিস
+প্যাকেজ
+কম্বো
+গিফট
 আমি
 না
 তুমি
