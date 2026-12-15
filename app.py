@@ -271,6 +271,8 @@ class KolomApp:
         self._voice_formatter = voice.SegmentFormatter()
         self._voice_download_busy = False
         self._voice_download_win = None
+        self._voice_test_busy = False
+        self._voice_test_result = ""
         self.voice_engine = voice.VoiceEngine(
             on_partial=lambda text: self.events.put(("voice_partial", text)),
             on_final=lambda text: self.events.put(("voice_final", text)),
@@ -598,6 +600,8 @@ class KolomApp:
                     self._voice_download_done(payload)
                 elif kind == "voice_dl_error":
                     self._voice_download_error(payload)
+                elif kind == "voice_test_done":
+                    self._voice_test_done(payload)
                 elif kind == "update_check":
                     self._start_update_check(manual=payload)
                 elif kind == "update_found":
@@ -1196,7 +1200,8 @@ class KolomApp:
         if not self.settings.get("voice_enabled", True):
             self._voice_notice("ভয়েস টাইপিং সেটিংস থেকে বন্ধ করা আছে।")
             return
-        ok, reason = voice.voice_available()
+        ok, reason = voice.voice_available(
+            folder=voice.model_dir(), log_failure=True)
         if not ok:
             self._voice_notice(reason)
             return
@@ -1401,10 +1406,17 @@ class KolomApp:
                     ("voice_dl_progress", p)))
                 self.events.put(("voice_dl_done", then_start))
             except voice.VoiceError as exc:
-                self.events.put(("voice_dl_error", str(exc)))
-            except Exception:
-                self.events.put(("voice_dl_error",
-                                 "মডেল ডাউনলোড ব্যর্থ হয়েছে।"))
+                log_path = voice.log_voice_error(
+                    "voice model download failed", exc,
+                    folder=voice.model_dir())
+                self.events.put(("voice_dl_error", voice.format_voice_error(
+                    str(exc), exc, log_path)))
+            except Exception as exc:
+                log_path = voice.log_voice_error(
+                    "voice model download failed", exc,
+                    folder=voice.model_dir())
+                self.events.put(("voice_dl_error", voice.format_voice_error(
+                    "মডেল ডাউনলোড ব্যর্থ হয়েছে।", exc, log_path)))
 
         threading.Thread(target=work, daemon=True,
                          name="kolom-voice-download").start()
@@ -1433,6 +1445,39 @@ class KolomApp:
         self._voice_download_win = None
         self._refresh_voice_settings()
         self._voice_notice(message)
+
+    def _start_voice_self_test(self):
+        if self._voice_test_busy:
+            return
+        if self.voice_engine.recording or self._voice_download_busy:
+            self._voice_notice(
+                "ভয়েস চলমান/মডেল ডাউনলোডের সময় টেস্ট করা যাবে না।")
+            return
+        self._voice_test_busy = True
+        self._voice_test_result = "ভয়েস টেস্ট চলছে…"
+        self._refresh_voice_settings()
+
+        def work():
+            try:
+                results = voice.run_voice_self_test(
+                    folder=voice.model_dir())
+                text = voice.format_self_test_results(
+                    results, voice.voice_log_path())
+            except Exception as exc:  # self-test itself must report
+                log_path = voice.log_voice_error(
+                    "voice self-test crashed", exc,
+                    folder=voice.model_dir())
+                text = voice.format_voice_error(
+                    "✗ ভয়েস টেস্ট চালানো যায়নি।", exc, log_path)
+            self.events.put(("voice_test_done", text))
+
+        threading.Thread(target=work, daemon=True,
+                         name="kolom-voice-self-test").start()
+
+    def _voice_test_done(self, text):
+        self._voice_test_busy = False
+        self._voice_test_result = text
+        self._refresh_voice_settings()
 
     def _refresh_voice_settings(self):
         win = self._windows.get("settings")
@@ -1645,17 +1690,35 @@ class KolomApp:
         voice_status.pack(fill="x", pady=(10, 2))
         voice_btn_row = tk.Frame(inner, bg=CARD)
         voice_btn_row.pack(fill="x", pady=(4, 6))
-        tk.Label(inner,
-                 text="গোপনীয়তা: অডিও আপনার PC-র বাইরে যায় না — মডেল "
-                      "ডাউনলোডের পর ভয়েস টাইপিং সম্পূর্ণ অফলাইন।\n"
-                      "কমান্ড: দাঁড়ি (।) · কমা (,) · প্রশ্ন চিহ্ন (?) · "
-                      "নতুন লাইন · নতুন অনুচ্ছেদ। Esc দিলে বাতিল।",
-                 font=self._f(9), fg=MUTED, bg=CARD, wraplength=480,
-                 justify="left").pack(anchor="w", pady=(2, 8))
+        voice_test_result = tk.Label(
+            inner, text=self._voice_test_result, font=self._f(9),
+            fg=INK, bg=SOFT, anchor="w", justify="left",
+            wraplength=480, padx=10, pady=6)
+        if self._voice_test_result:
+            voice_test_result.pack(fill="x", pady=(2, 6))
+        voice_privacy = tk.Label(
+            inner,
+            text="গোপনীয়তা: অডিও আপনার PC-র বাইরে যায় না — মডেল "
+                 "ডাউনলোডের পর ভয়েস টাইপিং সম্পূর্ণ অফলাইন।\n"
+                 "কমান্ড: দাঁড়ি (।) · কমা (,) · প্রশ্ন চিহ্ন (?) · "
+                 "নতুন লাইন · নতুন অনুচ্ছেদ। Esc দিলে বাতিল।",
+            font=self._f(9), fg=MUTED, bg=CARD, wraplength=480,
+            justify="left")
+        voice_privacy.pack(anchor="w", pady=(2, 8))
 
         def refresh_voice():
             for widget in voice_btn_row.winfo_children():
                 widget.destroy()
+            if self._voice_test_result:
+                voice_test_result.configure(text=self._voice_test_result)
+                if not voice_test_result.winfo_ismapped():
+                    voice_test_result.pack(fill="x", pady=(2, 6),
+                                           before=voice_privacy)
+            self._button(
+                voice_btn_row,
+                "টেস্ট চলছে…" if self._voice_test_busy
+                else "ভয়েস টেস্ট করুন",
+                self._start_voice_self_test).pack(side="left", padx=(0, 8))
             if voice.model_ready():
                 voice_status.configure(
                     text="মডেল: প্রস্তুত ✓ (অফলাইনে চলবে)", fg=GREEN)

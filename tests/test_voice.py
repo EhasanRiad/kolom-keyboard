@@ -2,9 +2,14 @@
 import hashlib
 import io
 import os
+import sys
 import tarfile
 import tempfile
+import types
 import unittest
+from unittest import mock
+
+import numpy as np
 
 import voice
 from controller import KeyboardController, VK_ESCAPE
@@ -209,6 +214,278 @@ class ControllerVoiceKeyTests(unittest.TestCase):
         decision = controller.handle_key(VK_ESCAPE)
         self.assertTrue(decision["suppress"])
         self.assertTrue(decision["voice_cancel"])
+
+
+def _write_model_files(folder):
+    os.makedirs(folder, exist_ok=True)
+    for name in voice.MODEL_FILES:
+        with open(os.path.join(folder, name), "wb") as fh:
+            fh.write(b"fake-" + name.encode())
+    return folder
+
+
+class VoiceDiagnosticsTests(unittest.TestCase):
+    def test_log_writes_traceback_and_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = _write_model_files(os.path.join(tmp, "model"))
+            try:
+                raise RuntimeError("recognizer exploded")
+            except RuntimeError as exc:
+                path = voice.log_voice_error(
+                    "voice dictation failed", exc, folder=folder, base=tmp)
+            self.assertEqual(path, os.path.join(tmp, "voice.log"))
+            with open(path, encoding="utf-8") as fh:
+                log = fh.read()
+            self.assertIn("RuntimeError: recognizer exploded", log)
+            self.assertIn("traceback:", log)
+            self.assertIn("model folder:", log)
+            self.assertIn("encoder.onnx:", log)
+            self.assertIn("default input device", log)
+
+    def test_popup_includes_detail_and_log_path(self):
+        exc = voice.VoiceError("ভয়েস মডেল লোড করা যায়নি।")
+        exc.__cause__ = RuntimeError("onnx load failed")
+        message = voice.format_voice_error(
+            str(exc), exc, r"C:\Users\test\AppData\KolomKeyboard\voice.log")
+        self.assertIn("ভয়েস মডেল লোড করা যায়নি", message)
+        self.assertIn("RuntimeError: onnx load failed", message)
+        self.assertIn("voice.log", message)
+
+    def test_engine_run_never_generic_only(self):
+        errors = []
+        engine = voice.VoiceEngine(on_error=errors.append)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = _write_model_files(os.path.join(tmp, "model"))
+            engine._dictate = mock.Mock(
+                side_effect=ValueError("decode blew up"))
+            with mock.patch.object(voice, "app_data_dir", return_value=tmp):
+                engine._run(folder)
+            self.assertEqual(engine.state, "idle")
+            self.assertIn("ValueError: decode blew up", errors[0])
+            self.assertIn("voice.log", errors[0])
+            self.assertNotIn("মাইক্রোফোন ঠিকমতো", errors[0])
+            with open(os.path.join(tmp, "voice.log"), encoding="utf-8") as fh:
+                self.assertIn("ValueError: decode blew up", fh.read())
+
+    def test_model_problems_are_specific(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = _write_model_files(tmp)
+            open(os.path.join(folder, "joiner.onnx"), "wb").close()
+            os.remove(os.path.join(folder, "tokens.txt"))
+            problems = voice.model_file_problems(folder)
+            self.assertTrue(any("joiner.onnx" in p and "0 byte" in p
+                                for p in problems))
+            self.assertTrue(any("tokens.txt" in p for p in problems))
+            with self.assertRaises(voice.VoiceError):
+                voice.validate_model_files(folder)
+
+
+class RecognizerRobustnessTests(unittest.TestCase):
+    def test_non_ascii_model_path_copied_to_ascii_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = _write_model_files(os.path.join(tmp, "বাংলা-মডেল"))
+            self.assertFalse(voice.is_ascii_path(source))
+            dest = voice.ensure_ascii_model_dir(
+                source, roots=[os.path.join(tmp, "cache")])
+            self.assertTrue(voice.is_ascii_path(dest))
+            self.assertTrue(all(
+                os.path.getsize(os.path.join(dest, name)) > 0
+                for name in voice.MODEL_FILES))
+
+    def test_recognizer_gets_cpu_and_greedy_when_supported(self):
+        seen = {}
+
+        class FakeRecognizer:
+            @staticmethod
+            def from_transducer(encoder, decoder, joiner, tokens,
+                                provider=None, decoding_method=None,
+                                **kwargs):
+                seen.update(provider=provider,
+                            decoding_method=decoding_method,
+                            encoder=encoder, kwargs=kwargs)
+                return object()
+
+        fake = types.SimpleNamespace(OnlineRecognizer=FakeRecognizer)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = _write_model_files(os.path.join(tmp, "model"))
+            voice.create_recognizer(folder, fake)
+        self.assertEqual(seen["provider"], "cpu")
+        self.assertEqual(seen["decoding_method"], "greedy_search")
+        self.assertTrue(seen["encoder"].endswith("encoder.onnx"))
+
+    def test_recognizer_retries_without_unsupported_optional_kwargs(self):
+        calls = []
+
+        class FakeRecognizer:
+            @staticmethod
+            def from_transducer(**kwargs):
+                calls.append(kwargs)
+                if "provider" in kwargs:
+                    raise TypeError("got an unexpected keyword argument")
+                return object()
+
+        fake = types.SimpleNamespace(OnlineRecognizer=FakeRecognizer)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = _write_model_files(os.path.join(tmp, "model"))
+            voice.create_recognizer(folder, fake)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("provider", calls[1])
+
+
+class MicrophoneFallbackTests(unittest.TestCase):
+    def test_resample_and_downmix_math(self):
+        stereo = np.column_stack([
+            np.linspace(0, 1, 4800, dtype=np.float32),
+            np.linspace(1, 0, 4800, dtype=np.float32)])
+        mono = voice.convert_audio_chunk(stereo, 48000, np)
+        self.assertEqual(len(mono), 1600)
+        self.assertTrue(np.allclose(mono, 0.5, atol=0.01))
+        same = voice.convert_audio_chunk(
+            np.ones((160, 1), dtype=np.float32), 16000, np)
+        self.assertEqual(len(same), 160)
+
+    def test_default_none_picks_first_and_native_format_retries(self):
+        attempts = []
+        callbacks = []
+
+        class FakeStream:
+            def __init__(self, **kwargs):
+                attempts.append(kwargs)
+                callbacks.append(kwargs["callback"])
+                if kwargs["samplerate"] == 16000:
+                    raise RuntimeError("invalid sample rate")
+            def start(self):
+                pass
+            def stop(self):
+                pass
+            def close(self):
+                pass
+
+        fake_sd = types.SimpleNamespace(
+            default=types.SimpleNamespace(device=(-1, -1)),
+            query_devices=lambda: [
+                {"name": "Speakers", "max_input_channels": 0,
+                 "default_samplerate": 48000},
+                {"name": "USB Mic", "max_input_channels": 2,
+                 "default_samplerate": 48000}],
+            InputStream=FakeStream)
+        index, device = voice.choose_input_device(fake_sd)
+        self.assertEqual(index, 1)
+        self.assertEqual(device["name"], "USB Mic")
+
+        received = []
+        stream, info = voice.open_microphone(
+            fake_sd, received.append, np)
+        self.assertEqual(info, {"device": 1, "samplerate": 48000,
+                                "channels": 2})
+        self.assertEqual(attempts[0]["samplerate"], 16000)
+        callbacks[-1](np.ones((4800, 2), dtype=np.float32),
+                      4800, None, None)
+        self.assertEqual(len(received[0]), 1600)
+        stream.close()
+
+
+class VoiceSelfTestTests(unittest.TestCase):
+    def _fake_deps(self):
+        return (
+            np,
+            types.SimpleNamespace(__version__="9.9"),
+            types.SimpleNamespace(__version__="8.8"))
+
+    def test_self_test_reports_each_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = _write_model_files(os.path.join(tmp, "model"))
+            stream = mock.Mock()
+            results = voice.run_voice_self_test(
+                folder=folder, base=tmp,
+                deps_loader=self._fake_deps,
+                recognizer_factory=lambda path: types.SimpleNamespace(
+                    create_stream=lambda: object()),
+                mic_opener=lambda callback: (
+                    stream, {"device": 1, "samplerate": 48000,
+                             "channels": 2}))
+            self.assertEqual([ok for _label, ok, _detail in results],
+                             [True, True, True, True])
+            text = voice.format_self_test_results(results)
+            self.assertEqual(text.count("✓"), 4)
+            stream.stop.assert_called_once()
+            stream.close.assert_called_once()
+
+    def test_self_test_failure_is_logged_with_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = _write_model_files(os.path.join(tmp, "model"))
+
+            def bad_recognizer(path):
+                raise RuntimeError("bad onnx graph")
+
+            results = voice.run_voice_self_test(
+                folder=folder, base=tmp,
+                deps_loader=self._fake_deps,
+                recognizer_factory=bad_recognizer,
+                mic_opener=lambda callback: (
+                    mock.Mock(), {"device": 0, "samplerate": 16000,
+                                  "channels": 1}))
+            self.assertFalse(results[2][1])
+            self.assertIn("bad onnx graph", results[2][2])
+            with open(os.path.join(tmp, "voice.log"), encoding="utf-8") as fh:
+                self.assertIn("bad onnx graph", fh.read())
+
+
+class DictateRegressionTests(unittest.TestCase):
+    def test_numpy_chunk_does_not_compare_to_tick_string(self):
+        finals = []
+        engine = voice.VoiceEngine(on_final=finals.append)
+        engine.state = "recording"
+
+        class FakeStream:
+            def accept_waveform(self, rate, samples):
+                self.samples = samples
+
+        class FakeRecognizer:
+            @staticmethod
+            def from_transducer(**kwargs):
+                return FakeRecognizer()
+            def create_stream(self):
+                return FakeStream()
+            def is_ready(self, stream):
+                return False
+            def decode_stream(self, stream):
+                pass
+            def get_result(self, stream):
+                return "আমার"
+            def is_endpoint(self, stream):
+                return False
+            def reset(self, stream):
+                pass
+
+        class FakeMic:
+            def __init__(self, **kwargs):
+                self.callback = kwargs["callback"]
+            def start(self):
+                self.callback(np.ones((1600, 1), dtype=np.float32),
+                              1600, None, None)
+                engine._stop_reason = "user"
+                engine._chunks.put(None)
+            def stop(self):
+                pass
+            def close(self):
+                pass
+
+        fake_sherpa = types.SimpleNamespace(
+            OnlineRecognizer=FakeRecognizer, __version__="fake")
+        fake_sd = types.SimpleNamespace(
+            default=types.SimpleNamespace(device=(0, 0)),
+            query_devices=lambda: [{
+                "name": "Mic", "max_input_channels": 1,
+                "default_samplerate": 16000}],
+            InputStream=FakeMic, __version__="fake")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = _write_model_files(os.path.join(tmp, "model"))
+            with mock.patch.dict(sys.modules, {
+                    "sherpa_onnx": fake_sherpa,
+                    "sounddevice": fake_sd}):
+                self.assertEqual(engine._dictate(folder), "user")
+        self.assertEqual(finals, ["আমার"])
 
 
 if __name__ == "__main__":

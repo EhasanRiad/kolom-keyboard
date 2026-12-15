@@ -26,7 +26,10 @@ jobs:
           pyinstaller --onefile --windowed --name KolomKeyboard
           --icon kolom.ico --add-data "kolom.ico;." --add-data "words_bn.txt;." --add-data "fonts;fonts"
           --collect-all sherpa_onnx --collect-binaries sherpa_onnx
-          --collect-all sounddevice main.py
+          --collect-data sherpa_onnx --hidden-import sherpa_onnx
+          --collect-all sounddevice --collect-binaries sounddevice
+          --collect-data sounddevice --hidden-import sounddevice
+          --hidden-import numpy main.py
       - name: Build KolomKeyboard-Setup.exe installer (Inno Setup)
         shell: pwsh
         run: |
@@ -61,12 +64,18 @@ jobs:
 
           **ডাউনলোড:** নিচের ``KolomKeyboard-Setup.exe`` ইনস্টল করুন।
 
-          নতুন v1.6.1:
-          - **আপডেটার ফিক্স:** অ্যাপের ভেতর থেকে আপডেট দিলে অ্যাপ বন্ধ হয়ে
-            আর না খোলা / পুরোনো সংস্করণ থেকে যাওয়ার সমস্যা ঠিক করা হয়েছে।
-            v1.5.0/v1.6.0 থেকে এই সংস্করণে আসতে একবার হাতে ইনস্টল করুন
-            (নিচের KolomKeyboard-Setup.exe; ট্রে থেকে অ্যাপ বন্ধ করে ইনস্টল)।
-            এর পরের আপডেট অ্যাপের ভেতর থেকেই হবে। সেটিংস ও শেখা শব্দ থাকবে।
+          নতুন v1.6.2:
+          - **ভয়েস স্টার্টআপ ফিক্স:** মাইক থেকে প্রথম audio chunk এলেই
+            ভয়েস বন্ধ হয়ে যাওয়ার বাগ ঠিক করা হয়েছে। মডেল লোড ও
+            মাইক্রোফোনের format/device fallback যোগ হয়েছে; সেটিংসে
+            **ভয়েস টেস্ট করুন** বোতামে ধাপে ধাপে ✓/✗ ফলাফল দেখা যাবে।
+            ভয়েসে সমস্যা হলে popup-এ আসল কারণ ও
+            `%APPDATA%\KolomKeyboard\voice.log`-এর পথ দেখাবে।
+          - **আপডেটার ফিক্স (v1.6.1):** অ্যাপের ভেতর থেকে আপডেট দিলে
+            অ্যাপ বন্ধ হয়ে আর না খোলা / পুরোনো সংস্করণ থেকে যাওয়ার
+            সমস্যা ঠিক করা হয়েছে। v1.5.0/v1.6.0 থেকে এলে একবার হাতে
+            ইনস্টল করুন; v1.6.1 থেকে আপডেট অ্যাপের ভেতর থেকেই হবে।
+            সেটিংস ও শেখা শব্দ থাকবে।
           - **বাংলা ভয়েস টাইপিং:** Ctrl+Alt+V বা টপ বারের মাইক বোতামে
             বাংলায় বললেই কার্সরে লেখা উঠবে। প্রথমবার প্রায় ৮৩ MB মডেল
             ডাউনলোড হবে, তারপর সম্পূর্ণ অফলাইন — অডিও PC-র বাইরে যায় না।

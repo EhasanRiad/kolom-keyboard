@@ -17,7 +17,7 @@ Word, Chrome, Notepad — সব জায়গায় টাইপ করা
 3. ট্রে আইকনে রাইট-ক্লিক করে মোড বদলানো, টপ বার দেখানো/লুকানো, লেআউট চার্ট,
    কনভার্টার, সেটিংস আর অটো-স্টার্ট চালু/বন্ধ করা যায়।
 
-## ভয়েস টাইপিং (v1.6.0)
+## ভয়েস টাইপিং (v1.6.0, ফিক্স v1.6.2)
 
 **বাংলায় বললেই লেখা উঠবে** — কণ্ঠ কিবোর্ডের মতো। `Ctrl+Alt+V` চাপুন,
 অথবা টপ বারের **মাইক (🎙) বোতামে** ক্লিক করুন (ট্রে মেনুতেও আছে)।
@@ -39,6 +39,14 @@ Word, Chrome, Notepad — সব জায়গায় টাইপ করা
 - সেটিংসে **ভয়েস টাইপিং** সুইচ, মডেলের অবস্থা, ডাউনলোড/মুছার বোতাম।
   মাইক্রোফোনের অনুমতি না থাকলে Windows Settings → Privacy →
   Microphone থেকে অনুমতি দিন।
+- **v1.6.2 ভয়েস ফিক্স:** প্রথম audio chunk এলেই ভয়েস বন্ধ হয়ে যাওয়ার
+  বাগ, মডেল পথে বাংলা/অন্য অক্ষর থাকলে লোড ব্যর্থ হওয়া, আর মাইকের
+  sample-rate/channel না মেলার সমস্যায় fallback যোগ হয়েছে। সেটিংসের
+  **ভয়েস টেস্ট করুন** বোতামে দরকারি অংশ, মডেল ফাইল, মডেল লোড ও
+  মাইক্রোফোন — প্রতিটি ধাপের ✓/✗ ফলাফল দেখা যাবে। তবু সমস্যা হলে
+  popup-এ আসল কারণ দেখাবে এবং বিস্তারিত traceback থাকবে
+  `%APPDATA%\KolomKeyboard\voice.log` ফাইলে; ওই ফাইলটি ডেভেলপারকে
+  পাঠালে কারণ ধরা যাবে।
 
 ## আপডেট (v1.5.0+)
 
@@ -206,7 +214,7 @@ Word, Chrome, Notepad — সব জায়গায় টাইপ করা
 ```bash
 python -m unittest discover -s tests   # ইঞ্জিন টেস্ট (যেকোনো OS-এ চলে)
 pip install -r requirements.txt pyinstaller
-pyinstaller --onefile --windowed --name KolomKeyboard --icon kolom.ico --add-data "kolom.ico;." --add-data "words_bn.txt;." --add-data "fonts;fonts" --collect-all sherpa_onnx --collect-binaries sherpa_onnx --collect-all sounddevice main.py
+pyinstaller --onefile --windowed --name KolomKeyboard --icon kolom.ico --add-data "kolom.ico;." --add-data "words_bn.txt;." --add-data "fonts;fonts" --collect-all sherpa_onnx --collect-binaries sherpa_onnx --collect-data sherpa_onnx --hidden-import sherpa_onnx --collect-all sounddevice --collect-binaries sounddevice --collect-data sounddevice --hidden-import sounddevice --hidden-import numpy main.py
 ```
 
 GitHub-এ পুশ দিলেই Actions Windows-এ বিল্ড করে সরাসরি Release-এ
