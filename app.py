@@ -88,9 +88,10 @@ SHORTCUT_ROWS = (
     ("Ctrl+Alt+E", "ইংরেজি"),
     ("Ctrl+Alt+P / F", "প্রভাত / ফোনেটিক (সেটিংসে চালু থাকলে)"),
     ("Ctrl+Alt+V", "ভয়েস টাইপিং চালু/বন্ধ"),
-    ("Tab", "প্রথম শব্দ সাজেশন বসাও"),
-    ("Alt+1..4", "সাজেশন বেছে বসাও"),
-    ("Esc", "সাজেশন লুকাও / ভয়েস বাতিল"),
+    ("↑ / ↓", "সাজেশন বাছাই — লেখায় সরাসরি বসবে"),
+    ("Enter", "মেসেজ সেন্ড (সাজেশন বসাবে না)"),
+    ("Tab / 1–5", "সাজেশন বেছে বসাও"),
+    ("Esc", "টাইপ করা শব্দে ফেরত / ভয়েস বাতিল"),
 )
 ANSI_FONT_NOTE = ("নোট: বিজয় (ANSI) মোডে লেখা SutonnyMJ এনকোডিংয়ে ওঠে। "
                   "Word-এ বাংলা দেখতে PC-তে SutonnyMJ ফন্ট ইনস্টল থাকতে হবে "
@@ -1091,11 +1092,12 @@ class KolomApp:
         return (x, y, x + pill.winfo_width(), y + pill.winfo_height())
 
     def _show_suggestions(self, words, highlight=0):
-        """Kontho-style numbered popup (সাদা খাতা theme): row 1 is
-        the raw English keystrokes typed ("rfv" for পার, even in
-        Unicode mode), rows 2-9 dictionary words, highlighted
-        row in deep-green tint.  Hover moves the highlight, click
-        accepts; the window never takes focus (no-activate)."""
+        """5-row numbered popup (সাদা খাতা theme, v1.6.8): row 1
+        raw English keystrokes ("rfv" for পার, even in Unicode
+        mode), row 2 the exact typed word (highlighted first),
+        rows 3-5 dictionary suggestions.  Arrow/hover live-
+        replaces the word in the text; click accepts; the window
+        never takes focus (no-activate)."""
         tk = self.tk
         if not words:
             if self._suggestion_pill is not None \
@@ -1129,7 +1131,7 @@ class KolomApp:
                           "bold" if i == active else "normal")
                     if ansi and i > 0 else self._f(11, i == active))
 
-        for index, word in enumerate(words[:9]):
+        for index, word in enumerate(words[:5]):
             row = tk.Frame(card, bg=CARD, cursor="hand2", height=26)
             row.pack(fill="x")
             row.pack_propagate(False)
@@ -1145,12 +1147,11 @@ class KolomApp:
                 widget.bind("<Button-1>", (lambda i: lambda e:
                             self._accept_suggestion(i))(index))
                 widget.bind("<Enter>", (lambda i: lambda e:
-                            (self.controller.set_suggestion_highlight(i),
-                             paint(i)))(index))
+                            self._preview_suggestion(i, paint))(index))
         self._suggestion_rows = rows
         paint(max(0, min(highlight, len(rows) - 1)))
         tk.Frame(card, bg=BORDER, height=1).pack(fill="x", pady=(3, 0))
-        tk.Label(card, text="↑↓ বাছাই · Tab/Enter বসান · Esc লুকান",
+        tk.Label(card, text="↑↓ লেখা বদলাবে · Enter সেন্ড · Tab/1–5 বসান · Esc ফেরত",
                  font=self._f(8), fg=MUTED, bg=CARD, anchor="w",
                  padx=10, pady=3).pack(fill="x")
         width, height = self._finish_shell(canvas, card, wid, 10, 4, 4)
@@ -1186,6 +1187,14 @@ class KolomApp:
         self._make_no_activate(win)
         win.deiconify()
         win.lift()
+
+    def _preview_suggestion(self, index, paint):
+        # Hover = same live replace as arrow keys (v1.6.8).
+        decision = self.controller.preview_suggestion(index)
+        paint(index)
+        if decision is not None and decision.get("jobs") \
+                and self.hook is not None:
+            self.hook.enqueue(decision)
 
     def _accept_suggestion(self, index):
         decision = self.controller.accept_suggestion(index)
@@ -1701,9 +1710,12 @@ class KolomApp:
         def toggle_suggestions():
             self.settings["suggestions_enabled"] = suggestions_var.get()
             save_settings(self.settings)
-            self.controller.suggestions_enabled = suggestions_var.get()
+            decision = self.controller.set_suggestions_enabled(
+                suggestions_var.get())
             if not suggestions_var.get():
-                self.controller.current_suggestions = []
+                # Restores typed word if a preview was on screen.
+                if decision.get("jobs") and self.hook is not None:
+                    self.hook.enqueue(decision)
                 self._show_suggestions([])
 
         def toggle_number_keys():
@@ -1728,11 +1740,11 @@ class KolomApp:
                              "টপ বারের ড্রপডাউনে যোগ করুন", phonetic_var,
                              toggle_optional),
             self._switch_row(inner, "শব্দ সাজেশন",
-                             "কণ্ঠ-স্টাইল ১–৯ তালিকা · ↑↓ বাছাই, "
-                             "Tab/Enter বসান",
+                             "৫ সারির তালিকা · ↑↓ লেখা বদলাবে, "
+                             "Enter সেন্ড",
                              suggestions_var, toggle_suggestions),
             self._switch_row(inner, "সংখ্যা কী দিয়ে সাজেশন",
-                             "পপআপ খোলা থাকলে 1–9 চাপলেই ওই শব্দ "
+                             "পপআপ খোলা থাকলে 1–5 চাপলেই ওই শব্দ "
                              "বসবে (বন্ধ থাকলে সংখ্যা টাইপ হবে)",
                              number_keys_var, toggle_number_keys),
             self._switch_row(inner, "টপ বার",

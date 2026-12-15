@@ -7,6 +7,7 @@ learned into a small JSON file and ranked above the dictionary.
 """
 
 import bisect
+import heapq
 import json
 import os
 import re
@@ -56,8 +57,9 @@ def load_words(path=None):
 
 
 def is_bengali_word(word):
-    """Learnable/suggestible: Bengali letters only, no digits."""
-    if len(word) < 3:
+    """Learnable/suggestible: Bengali letters only, no digits.
+    Two codepoints minimum so কি/না/তো-type short words learn too."""
+    if len(word) < 2:
         return False
     return all("\u0980" <= ch <= "\u09ff" and not ("\u09e6" <= ch <= "\u09ef")
                for ch in word)
@@ -154,7 +156,7 @@ class SuggestionEngine:
         return result
 
     def _suggest(self, prefix, limit=8):
-        if len(prefix) < 2:
+        if len(prefix) < 1:
             return []
         def _ct(w):
             v = self.user_counts.get(w, 0)
@@ -173,10 +175,19 @@ class SuggestionEngine:
         for word in self.sorted_words[lo:hi]:
             if word != prefix and word not in self.user_counts:
                 candidates.append(word)
-            if len(candidates) > 600:  # plenty; frequency sort picks best
+            # 1-letter prefixes (v1.6.8 popup from first letter)
+            # match thousands of words; scan them all so frequency
+            # order, not alphabetical order, picks the best.
+            if len(candidates) > 20000:
                 break
-        candidates.sort(key=lambda w: (self.rank[w], len(w)))
-        result.extend(candidates[:limit - len(result)])
+        need = limit - len(result)
+        if len(candidates) > need * 20:
+            best = heapq.nsmallest(
+                need, candidates, key=lambda w: (self.rank[w], len(w)))
+        else:
+            candidates.sort(key=lambda w: (self.rank[w], len(w)))
+            best = candidates[:need]
+        result.extend(best)
         return result
 
 
