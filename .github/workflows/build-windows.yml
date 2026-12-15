@@ -12,6 +12,9 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -43,7 +46,7 @@ jobs:
       - name: Smoke test live updater fetch
         shell: pwsh
         run: |
-          python -c "import updater; info = updater.fetch_latest('EhasanRiad/kolom-keyboard'); print(info); assert info['version'] and info['url'].startswith('https://github.com/') and info['url'].endswith('KolomKeyboard-Setup.exe')"
+          python -c "import updater; info = updater.fetch_latest('EhasanRiad/kolom-keyboard'); print(info['version'], info['url']); assert info['version'] and info['url'].startswith('https://github.com/') and info['url'].endswith('KolomKeyboard-Setup.exe')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Cache voice model
         uses: actions/cache@v4
