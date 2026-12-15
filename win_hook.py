@@ -72,11 +72,29 @@ user32.CallNextHookEx.restype = ctypes.c_ssize_t
 user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int,
                                   wintypes.WPARAM, wintypes.LPARAM]
 user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+user32.UnhookWindowsHookEx.restype = wintypes.BOOL
 user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG),
                                wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.GetMessageW.restype = ctypes.c_int
+user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.DispatchMessageW.restype = ctypes.c_ssize_t
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT,
+                                      wintypes.WPARAM, wintypes.LPARAM]
+user32.PostThreadMessageW.restype = wintypes.BOOL
 user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+user32.SendInput.restype = wintypes.UINT
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.GetKeyState.argtypes = [ctypes.c_int]
+user32.GetKeyState.restype = ctypes.c_short
+# 64-bit handles must never pass through ctypes' default int return:
+# a truncated HMODULE makes SetWindowsHookExW fail silently, and then
+# no key is ever intercepted (the v1.0.0 bug).
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
 
 def _send_inputs(inputs):
@@ -132,9 +150,11 @@ class HookService:
         the app marshals it to the UI thread via its own queue.
     """
 
-    def __init__(self, controller, on_mode_change):
+    def __init__(self, controller, on_mode_change, on_error=None):
         self.controller = controller
         self.on_mode_change = on_mode_change
+        self.on_error = on_error
+        self.hook_ok = None  # None = not tried yet, True/False after start
         self.jobs = queue.Queue()
         self._suppressed_down = set()
         self._thread_id = None
@@ -217,8 +237,20 @@ class HookService:
         module = kernel32.GetModuleHandleW(None)
         self._kb_hook = user32.SetWindowsHookExW(
             WH_KEYBOARD_LL, self._kb_proc, module, 0)
+        if not self._kb_hook:  # retry with NULL module handle
+            self._kb_hook = user32.SetWindowsHookExW(
+                WH_KEYBOARD_LL, self._kb_proc, None, 0)
         self._mouse_hook = user32.SetWindowsHookExW(
             WH_MOUSE_LL, self._mouse_proc, module, 0)
+        if not self._mouse_hook:
+            self._mouse_hook = user32.SetWindowsHookExW(
+                WH_MOUSE_LL, self._mouse_proc, None, 0)
+        self.hook_ok = bool(self._kb_hook)
+        if not self.hook_ok and self.on_error:
+            err = ctypes.get_last_error()
+            self.on_error(f"কিবোর্ড হুক চালু হয়নি (Windows error {err})। "
+                          "অ্যাপটি বন্ধ করে আবার চালান, প্রয়োজনে "
+                          "Run as administrator দিয়ে দেখুন।")
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             user32.TranslateMessage(ctypes.byref(msg))

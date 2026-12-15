@@ -146,7 +146,8 @@ class KolomApp:
         from win_hook import HookService
         self.hook = HookService(
             self.controller,
-            on_mode_change=lambda mode: self.events.put(("mode", mode)))
+            on_mode_change=lambda mode: self.events.put(("mode", mode)),
+            on_error=lambda msg: self.events.put(("error", msg)))
         self.hook.start()
         threading.Thread(target=self._run_tray, daemon=True,
                          name="kolom-tray").start()
@@ -225,6 +226,9 @@ class KolomApp:
                 elif kind == "autostart":
                     set_autostart(not autostart_enabled())
                     self._refresh_tray()
+                elif kind == "error":
+                    from tkinter import messagebox
+                    messagebox.showerror(APP_NAME_BN, payload)
                 elif kind == "quit":
                     self.quit()
                     return
@@ -276,12 +280,19 @@ class KolomApp:
         never show in the taskbar/Alt-Tab."""
         try:
             import ctypes
+            from ctypes import wintypes
             hwnd = win.winfo_id()
             user32 = ctypes.WinDLL("user32")
+            # 64-bit safe variants with full signatures (no truncated handles)
+            user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+            user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int,
+                                                 ctypes.c_ssize_t]
+            user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
             GWL_EXSTYLE = -20
-            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
-                                  style | 0x08000000 | 0x00000080)
+            style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+            user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+                                     style | 0x08000000 | 0x00000080)
         except Exception:
             pass
 
@@ -311,7 +322,7 @@ class KolomApp:
 
     def _build_settings(self):
         tk = self.tk
-        win = self._new_window(f"{APP_NAME_BN} — সেটিংস", "460x560")
+        win = self._new_window(f"{APP_NAME_BN} — সেটিংস", "460x640")
         frame = tk.Frame(win, padx=18, pady=14)
         frame.pack(fill="both", expand=True)
         tk.Label(frame, text=f"{APP_NAME_BN}  v{APP_VERSION}",
@@ -349,6 +360,15 @@ class KolomApp:
                        variable=autostart_var, command=toggle_autostart,
                        font=("Nirmala UI", 10)).pack(anchor="w")
 
+        tk.Label(frame, text="এখানে ক্লিক করে টাইপ করে টেস্ট করুন:",
+                 font=("Nirmala UI", 11, "bold")).pack(anchor="w", pady=(14, 2))
+        test_box = tk.Text(frame, height=2, font=("Nirmala UI", 13),
+                           wrap="word")
+        test_box.pack(fill="x")
+        tk.Label(frame, text="বিজয় মোডে g f m f v চাপলে ‘আমার’ আসার কথা। "
+                             "না এলে ট্রে আইকন থেকে মোড বদলে আবার দেখুন।",
+                 font=("Nirmala UI", 9), fg="#555555").pack(anchor="w",
+                                                            pady=(2, 0))
         tk.Label(frame, text="শর্টকাট:", font=("Nirmala UI", 11, "bold")
                  ).pack(anchor="w", pady=(14, 2))
         tk.Label(frame, text=SHORTCUTS_TEXT, font=("Nirmala UI", 10),
@@ -420,12 +440,21 @@ class KolomApp:
         return win
 
 
+_mutex_handle = None  # kept alive for the life of the process
+
+
 def _single_instance():
     """True if we are the first instance (Windows named mutex)."""
+    global _mutex_handle
     try:
         import ctypes
+        from ctypes import wintypes
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateMutexW(None, False, "KolomKeyboardSingleInstance")
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL,
+                                          wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        _mutex_handle = kernel32.CreateMutexW(
+            None, False, "KolomKeyboardSingleInstance")
         return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
     except Exception:
         return True
@@ -445,7 +474,29 @@ def main():
         except Exception:
             pass
         return 0
-    KolomApp().run()
+    try:
+        KolomApp().run()
+    except Exception:
+        # Never die silently: log it and tell the user where the log is.
+        import traceback
+        log_path = os.path.join(os.path.dirname(settings_path()),
+                                "kolom-error.log")
+        try:
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(traceback.format_exc() + "\n")
+        except Exception:
+            pass
+        try:
+            import ctypes
+            ctypes.WinDLL("user32").MessageBoxW(
+                None,
+                "কলম Keyboard চালু হতে পারেনি।\n"
+                f"এরর লগ: {log_path}\n"
+                "এই ফাইলটা ডেভেলপারকে পাঠান।",
+                APP_NAME_BN, 0x10)
+        except Exception:
+            pass
+        return 1
     return 0
 
 
