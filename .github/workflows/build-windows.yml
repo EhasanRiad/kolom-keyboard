@@ -92,6 +92,51 @@ jobs:
           & $iscc "/DMyAppVersion=$version" kolom.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item dist-installer/KolomKeyboard-Setup.exe ./KolomKeyboard-Setup.exe -Force
+      # REAL silent-install smoke: run the built Setup.exe exactly as
+      # the update helper does (args from updater.installer_command,
+      # incl. /LOG=<path>) plus /DIR=<temp>\KolomTest.  This is the
+      # proof that was missing when /LOG="..." (embedded quotes) made
+      # Inno exit 1 on the user's PC without installing.  The silent
+      # [Run] entry launches the installed app --background; the
+      # finally block always kills it and cleans the test folder.
+      - name: Smoke test real silent install (Setup.exe as helper runs it)
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:TEMP 'kolom-ci-real-install'
+          if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
+          $installDir = Join-Path $dir 'KolomTest'
+          New-Item -ItemType Directory -Force $installDir | Out-Null
+          $ilog = Join-Path $dir 'update-install.log'
+          $env:KOLOM_SETUP = (Resolve-Path ./KolomKeyboard-Setup.exe).Path
+          $env:KOLOM_ILOG = $ilog
+          $cmdJson = python -c "import json, os, updater; print(json.dumps(updater.installer_command(os.environ['KOLOM_SETUP'], os.environ['KOLOM_ILOG'])))"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cmd = @($cmdJson | ConvertFrom-Json)
+          $setupExe = $cmd[0]
+          $setupArgs = @($cmd[1..($cmd.Count - 1)]) + "/DIR=$installDir"
+          Write-Host "installer: $setupExe"
+          Write-Host "args: $($setupArgs -join ' ')"
+          foreach ($a in $setupArgs) {
+            if ($a.Contains('"')) { Write-Host "embedded quote in arg: $a"; exit 1 }
+          }
+          $failed = $null
+          try {
+            $proc = Start-Process -FilePath $setupExe -ArgumentList $setupArgs -Wait -PassThru
+            if (Test-Path $ilog) { Get-Content $ilog }
+            if ($proc.ExitCode -ne 0) { throw "silent install exit $($proc.ExitCode)" }
+            $installedExe = Join-Path $installDir 'KolomKeyboard.exe'
+            if (-not (Test-Path $installedExe)) { throw "installed exe missing: $installedExe" }
+            if (-not (Test-Path $ilog)) { throw "install log missing: $ilog" }
+            Write-Host "real silent install OK: $installedExe"
+          } catch {
+            $failed = $_
+          } finally {
+            Get-Process -Name 'KolomKeyboard' -ErrorAction SilentlyContinue |
+              Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+            Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          if ($failed) { Write-Host "real silent install smoke FAILED: $failed"; exit 1 }
       # Publish straight to a GitHub Release. No artifact upload step
       # (artifact storage quota must never block a release).
       # Re-pushing the same version replaces the installer on that release.
@@ -111,7 +156,18 @@ jobs:
 
           **ডাউনলোড:** নিচের ``KolomKeyboard-Setup.exe`` ইনস্টল করুন।
 
-          নতুন v1.6.6:
+          নতুন v1.6.7:
+          - **আপডেটার ফিক্স:** v1.6.5 থেকে ইন-অ্যাপ আপডেটে ইনস্টলার
+            শুরু হয়েই বন্ধ হয়ে যেত (পুরোনো সংস্করণই থেকে যেত) —
+            ইনস্টলারের লগ আর্গুমেন্টে বাড়তি উদ্ধৃতি চিহ্নই কারণ ছিল,
+            ঠিক করা হয়েছে। নীরব ইনস্টল তবু ব্যর্থ হলে আবার চেষ্টা
+            হবে, তাতেও না হলে ইনস্টলার চোখের সামনে খুলবে যাতে হাতে
+            শেষ করা যায়। রিলিজের আগে CI এখন আসল ইনস্টলার নীরবে
+            ইনস্টল করেও পরীক্ষা করে।
+          - **v1.6.5 বা আগের থেকে একবার হাতে
+            KolomKeyboard-Setup.exe ইনস্টল করুন** (ভাঙা আপডেটারটা
+            ওই সংস্করণে); v1.6.7 থেকে আপডেট অ্যাপের ভেতর থেকেই হবে।
+          আগের v1.6.6:
           - **বড় শব্দভান্ডার:** প্রায় ৪৪ হাজার বাংলা শব্দে সাজেশন,
             আপনার বেশি লেখা শব্দ শিখে সবার আগে দেখাবে।
           - সাজেশনের ১ নম্বর ইংরেজি সারি বাছলে ইংরেজিই বসবে।
@@ -125,7 +181,7 @@ jobs:
             হেল্পার চালু হওয়া নিশ্চিত হয়েই অ্যাপ বন্ধ হয় (চালু না
             হলে অ্যাপ বন্ধ হবে না, কারণ জানাবে)। v1.6.4 বা আগের
             থেকে এলে **এই একবার হাতে KolomKeyboard-Setup.exe
-            ইনস্টল করুন**; v1.6.5 থেকে আপডেট অ্যাপের ভেতর থেকেই হবে।
+            ইনস্টল করুন** (v1.6.7-এর নোট দেখুন)।
           আগের v1.6.4:
           - **কণ্ঠ-স্টাইল শব্দ সাজেশন:** লিখতে লিখতেই কার্সরের নিচে
             ১–৯ নম্বরযুক্ত তালিকা — ১ নম্বরে টাইপ করা ইংরেজি কী (rfv),
