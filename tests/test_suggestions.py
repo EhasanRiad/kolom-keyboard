@@ -626,3 +626,151 @@ class V168Test(unittest.TestCase):
         ctl.set_suggestions_enabled(False)
         self.assertEqual(ctl.engine.emitted, "আমা")
         self.assertEqual(ctl.current_suggestions, [])
+
+
+class V169NumberTest(unittest.TestCase):
+    """Ehasan 2026-12-16: numbers get the same system -- row 1
+    English digits as typed, row 2 Bangla digits below it and
+    selected, no dictionary rows.  Plain digit keys keep typing
+    the number; arrows live-replace; Enter sends."""
+
+    def _ctl(self, mode="bijoy_unicode", **kw):
+        return KeyboardController(
+            mode, enabled_modes=("english", "bijoy_unicode",
+                                 "bijoy_ansi", "probhat", "phonetic"),
+            suggester=SuggestionEngine(load_words()), **kw)
+
+    def test_digit_rows_only_two_row2_selected(self):
+        ctl = self._ctl()
+        d = type_keys(ctl, "123")
+        self.assertEqual(d["suggestions"], ["123", "১২৩"])
+        self.assertEqual(d["suggestion_highlight"], 1)
+        self.assertEqual(ctl.engine.emitted, "১২৩")  # row 2 in text
+
+    def test_phone_number_digit_by_digit(self):
+        ctl = self._ctl()
+        for keys, rows in (("0", ["0", "০"]),
+                           ("01", ["01", "০১"]),
+                           ("01712", ["01712", "০১৭১২"])):
+            ctl2 = self._ctl()
+            d = type_keys(ctl2, keys)
+            self.assertEqual(d["suggestions"], rows)
+        d = type_keys(ctl, "01712345678")
+        self.assertEqual(ctl.engine.emitted, "০১৭১২৩৪৫৬৭৮")
+        self.assertEqual(d["suggestions"],
+                         ["01712345678", "০১৭১২৩৪৫৬৭৮"])
+
+    def test_arrow_live_replace_english_bangla(self):
+        ctl = self._ctl()
+        type_keys(ctl, "123")
+        ctl.handle_key(VK_UP)                        # row 1 English
+        self.assertEqual(ctl.engine.emitted, "123")
+        ctl.handle_key(VK_DOWN)                      # row 2 Bangla
+        self.assertEqual(ctl.engine.emitted, "১২৩")
+        ctl.handle_key(VK_DOWN)                      # wraps to row 1
+        self.assertEqual(ctl.engine.emitted, "123")
+
+    def test_enter_sends_digits(self):
+        ctl = self._ctl()
+        type_keys(ctl, "123")
+        ctl.handle_key(VK_UP)                        # English in text
+        d = ctl.handle_key(VK_RETURN)
+        self.assertEqual(ctl.engine.emitted, "123\n")
+        self.assertEqual(d["suggestions"], [])
+        ctl2 = self._ctl()
+        type_keys(ctl2, "456")
+        ctl2.handle_key(VK_RETURN)                   # Bangla sends
+        self.assertEqual(ctl2.engine.emitted, "৪৫৬\n")
+
+    def test_tab_and_alt_number_select(self):
+        ctl = self._ctl()
+        type_keys(ctl, "123")
+        ctl.handle_key(VK_TAB)                       # highlighted row 2
+        self.assertEqual(ctl.engine.emitted, "১২৩ ")
+        ctl = self._ctl()
+        type_keys(ctl, "123")
+        d = ctl.handle_key(ord("1"), alt=True)       # Alt+1 = English
+        self.assertEqual(ctl.engine.emitted, "123 ")
+        self.assertEqual(d["committed"], "123")
+        ctl = self._ctl()
+        type_keys(ctl, "123")
+        ctl.handle_key(ord("2"), alt=True)           # Alt+2 = Bangla
+        self.assertEqual(ctl.engine.emitted, "১২৩ ")
+
+    def test_esc_restores_bangla_digits(self):
+        ctl = self._ctl()
+        type_keys(ctl, "123")
+        ctl.handle_key(VK_UP)
+        self.assertEqual(ctl.engine.emitted, "123")
+        d = ctl.handle_key(VK_ESCAPE)
+        self.assertEqual(ctl.engine.emitted, "১২৩")
+        self.assertEqual(d["suggestions"], [])
+
+    def test_all_bangla_modes(self):
+        for mode in ("bijoy_unicode", "bijoy_ansi",
+                     "probhat", "phonetic"):
+            ctl = self._ctl(mode)
+            d = type_keys(ctl, "123")
+            # Row 2 SHOWS Bangla digits in every mode (ANSI too).
+            self.assertEqual(d["suggestions"], ["123", "১২৩"], mode)
+            self.assertEqual(d["suggestion_highlight"], 1, mode)
+
+    def test_ansi_accept_bangla_digits_encodes(self):
+        ctl = self._ctl("bijoy_ansi")
+        type_keys(ctl, "123")
+        self.assertEqual(ctl.engine.emitted, "123")  # ANSI glyphs
+        ctl.handle_key(VK_TAB)
+        self.assertEqual(ctl.engine.emitted, "123 ")
+
+    def test_mixed_word_and_digits_keeps_word_popup(self):
+        ctl = self._ctl(number_key_suggestions=False)
+        d = type_keys(ctl, "rfv123")                 # পার১২৩
+        self.assertEqual(ctl.engine.emitted, "পার১২৩")
+        self.assertEqual(d["suggestions"][:2], ["rfv123", "পার১২৩"])
+        ctl = self._ctl()
+        d = type_keys(ctl, "123r")                   # ১২৩প
+        self.assertEqual(ctl.engine.emitted, "১২৩প")
+        self.assertEqual(d["suggestions"][:2], ["123r", "১২৩প"])
+
+    def test_backspace_updates_digit_rows(self):
+        ctl = self._ctl()
+        type_keys(ctl, "123")
+        d = ctl.handle_key(VK_BACK)
+        self.assertEqual(d["suggestions"], ["12", "১২"])
+        ctl.handle_key(VK_BACK)
+        d = ctl.handle_key(VK_BACK)
+        self.assertEqual(ctl.engine.emitted, "")
+        self.assertEqual(d["suggestions"], [])
+
+
+class V169SmoothPopupTest(unittest.TestCase):
+    """Fast typing shook the popup because _show_suggestions
+    destroyed and recreated the Toplevel on every keystroke.
+    The window is now built once and updated in place."""
+
+    def _app_source(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "app.py")
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def _method(self, src, name):
+        start = src.index(f"    def {name}(")
+        nxt = src.index("\n    def ", start + 1)
+        return src[start:nxt]
+
+    def test_show_suggestions_never_recreates_window(self):
+        body = self._method(self._app_source(), "_show_suggestions")
+        self.assertNotIn(".destroy(", body)
+        self.assertNotIn("Toplevel(", body)
+        self.assertNotIn("update_idletasks", body)
+        # Unchanged content short-circuits before any redraw.
+        self.assertIn("self._suggestion_state", body)
+        # Reposition only past a movement threshold.
+        self.assertIn("> 3", body)
+
+    def test_popup_built_once_with_fixed_rows(self):
+        src = self._app_source()
+        build = self._method(src, "_build_suggestion_pill")
+        self.assertIn("range(5)", build)
+        # The build helper is the only suggestion Toplevel site.
+        self.assertEqual(src.count("_build_suggestion_pill()"), 1)
