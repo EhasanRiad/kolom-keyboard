@@ -1,9 +1,8 @@
 name: Build Kolom Keyboard (Windows)
 
 on:
-  push:
-    branches: [main, master]
-    tags: ["v*"]
+  # Auto-build OFF (Ehasan 2026-12-16): commits do not build.
+  # Build manually: Actions -> Build Kolom Keyboard -> Run workflow.
   workflow_dispatch:
 
 permissions:
@@ -112,7 +111,15 @@ jobs:
 
           **ডাউনলোড:** নিচের ``KolomKeyboard-Setup.exe`` ইনস্টল করুন।
 
-          নতুন v1.6.5:
+          নতুন v1.6.6:
+          - **বড় শব্দভান্ডার:** প্রায় ৪৪ হাজার বাংলা শব্দে সাজেশন,
+            আপনার বেশি লেখা শব্দ শিখে সবার আগে দেখাবে।
+          - সাজেশনের ১ নম্বর ইংরেজি সারি বাছলে ইংরেজিই বসবে।
+          - **Enter এখন সরাসরি মেসেজ সেন্ড** — সাজেশন বসাবে না,
+            Tab দিয়ে সাজেশন বসবে।
+          - অটো-বিল্ড বন্ধ: commit-এ বিল্ড হবে না, Actions থেকে
+            হাতে Run workflow দিলে রিলিজ হবে।
+          আগের v1.6.5:
           - **আপডেটার self-helper ফিক্স:** PowerShell হেল্পার বাদ —
             এখন অ্যাপ নিজের exe-র কপি হেল্পার হিসেবে চালায় এবং
             হেল্পার চালু হওয়া নিশ্চিত হয়েই অ্যাপ বন্ধ হয় (চালু না
