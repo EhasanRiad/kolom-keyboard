@@ -43,6 +43,26 @@ jobs:
           $report = Join-Path $env:TEMP 'kolom-selftest.txt'
           if (Test-Path $report) { Get-Content $report }
           if ($proc.ExitCode -ne 0) { Write-Host "self-test exit $($proc.ExitCode)"; exit 1 }
+      - name: Smoke test update helper (fake installer)
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:TEMP 'kolom-ci-helper'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $fake = Join-Path $dir 'fake-installer.bat'
+          Set-Content -LiteralPath $fake -Value '@echo off' -Encoding ascii
+          Add-Content -LiteralPath $fake -Value 'exit /b 0' -Encoding ascii
+          $log = Join-Path $dir 'update.log'
+          $ilog = Join-Path $dir 'update-install.log'
+          $marker = Join-Path $dir 'started.marker'
+          $appExe = Join-Path $dir 'NoSuchApp.exe'
+          $proc = Start-Process -FilePath dist/KolomKeyboard.exe -ArgumentList @('--update-helper', $fake, $appExe, $log, $ilog, $marker) -Wait -PassThru
+          if (Test-Path $log) { Get-Content $log }
+          if ($proc.ExitCode -ne 0) { Write-Host "helper exit $($proc.ExitCode)"; exit 1 }
+          $text = Get-Content $log -Raw
+          foreach ($need in @('helper started', 'installer exit code 0', 'helper finished')) {
+            if ($text -notlike "*$need*") { Write-Host "missing log line: $need"; exit 1 }
+          }
+          if (-not (Test-Path $marker)) { Write-Host 'handshake marker missing'; exit 1 }
       - name: Smoke test live updater fetch
         shell: pwsh
         run: |
@@ -92,7 +112,14 @@ jobs:
 
           **ডাউনলোড:** নিচের ``KolomKeyboard-Setup.exe`` ইনস্টল করুন।
 
-          নতুন v1.6.4:
+          নতুন v1.6.5:
+          - **আপডেটার self-helper ফিক্স:** PowerShell হেল্পার বাদ —
+            এখন অ্যাপ নিজের exe-র কপি হেল্পার হিসেবে চালায় এবং
+            হেল্পার চালু হওয়া নিশ্চিত হয়েই অ্যাপ বন্ধ হয় (চালু না
+            হলে অ্যাপ বন্ধ হবে না, কারণ জানাবে)। v1.6.4 বা আগের
+            থেকে এলে **এই একবার হাতে KolomKeyboard-Setup.exe
+            ইনস্টল করুন**; v1.6.5 থেকে আপডেট অ্যাপের ভেতর থেকেই হবে।
+          আগের v1.6.4:
           - **কণ্ঠ-স্টাইল শব্দ সাজেশন:** লিখতে লিখতেই কার্সরের নিচে
             ১–৯ নম্বরযুক্ত তালিকা — ১ নম্বরে টাইপ করা ইংরেজি কী (rfv),
             ২ নম্বর থেকে অভিধানের শব্দ (হাইলাইট ২ নম্বরে)। ↑↓ দিয়ে
