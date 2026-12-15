@@ -115,6 +115,31 @@ class UserWords:
         self.save()
         return True
 
+    def is_learned(self, word):
+        return normalize(word.strip()) in self.counts
+
+    def sorted_words(self):
+        """[(word, count), ...] most-used first (settings list)."""
+        return sorted(
+            ((w, v.get("c", 0)) for w, v in self.counts.items()),
+            key=lambda kv: (-kv[1], kv[0]))
+
+    def delete(self, word):
+        """Forget one learned word (in place: the suggestion
+        engine holds a reference to self.counts)."""
+        word = normalize(word.strip())
+        if word not in self.counts:
+            return False
+        del self.counts[word]
+        self.save()
+        return True
+
+    def clear(self):
+        count = len(self.counts)
+        self.counts.clear()     # in place, see delete()
+        self.save()
+        return count
+
     def save(self):
         if not self.path:
             return

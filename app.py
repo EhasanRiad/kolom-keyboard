@@ -23,6 +23,7 @@ import webbrowser
 
 from version import (APP_NAME, APP_NAME_BN, APP_VERSION, DEVELOPER_NAME,
                      DEVELOPER_URL, GITHUB_REPO)
+import polish
 import updater
 import voice
 from engine import MODES, MODE_LABELS_BN, MODE_LETTERS
@@ -30,28 +31,32 @@ from controller import KeyboardController, MAIN_MODES, OPTIONAL_MODES
 from suggestions import SuggestionEngine, UserWords, load_words
 
 # ---------------------------------------------------------------------------
-# Design tokens -- Design B "সাদা খাতা": warm paper, deep green, red dot
+# Design tokens -- Design B "সাদা খাতা": warm paper, deep green, red dot.
+# v1.8.0: tokens live in polish.THEMES (light = Design B exactly,
+# dark = same green/red on deep green-charcoal); apply_theme()
+# swaps the module globals and the UI surfaces are rebuilt.
 # ---------------------------------------------------------------------------
-INK = "#1F2A24"          # ink text
-GREEN = "#046A4A"        # primary deep green
-GREEN_DARK = "#065F46"
-RED = "#DC2626"          # accent dot
-INDIGO = GREEN_DARK      # legacy aliases kept for shared helpers
-VIOLET = GREEN
-ACCENT = GREEN
-BG = "#F7F3EA"           # warm paper-white
-CARD = "#FFFFFF"
-BORDER = "#E7DFCE"       # warm soft border
-MUTED = "#7A7568"
-SOFT = "#E6F2EC"         # soft green fill
-SOFT_HOVER = "#D8EBDF"
-BAR_BG = "#FFFFFF"       # white top-bar pill
-BAR_BORDER = "#E7DFCE"
-BAR_MUTED = "#6B7268"
-BAR_HOVER = "#F1EAD9"    # paper hover
-AMBER_BG = "#FFFBEB"
-AMBER_BORDER = "#FDE68A"
-AMBER_TEXT = "#92400E"
+INK = GREEN = GREEN_DARK = RED = BG = CARD = BORDER = MUTED = ""
+SOFT = SOFT_HOVER = BAR_BG = BAR_BORDER = BAR_MUTED = BAR_HOVER = ""
+AMBER_BG = AMBER_BORDER = AMBER_TEXT = SHADOW = KEYCAP_BG = ""
+KEYCAP_BORDER = SWITCH_OFF = NAV_BG = ""
+INDIGO = VIOLET = ACCENT = ""   # legacy aliases, set by apply_theme
+CURRENT_THEME = "light"
+
+
+def apply_theme(name):
+    """Swap every design token to theme `name` (light/dark)."""
+    global CURRENT_THEME, INDIGO, VIOLET, ACCENT
+    palette = polish.theme_palette(name)
+    globals().update(palette)
+    CURRENT_THEME = name if name in polish.THEMES else "light"
+    INDIGO = palette["GREEN_DARK"]
+    VIOLET = palette["GREEN"]
+    ACCENT = palette["GREEN"]
+    return CURRENT_THEME
+
+
+apply_theme("light")
 
 MODE_COLORS = {
     "english": (148, 163, 184),      # gray dot
@@ -164,23 +169,18 @@ def detailed_error(summary, exc, log_path=""):
 
 
 def load_settings():
-    defaults = {"mode": "bijoy_unicode", "indicator": True,
-                "topbar": True, "topbar_x": None, "topbar_y": None,
-                "probhat_enabled": False, "phonetic_enabled": False,
-                "suggestions_enabled": True, "voice_enabled": True,
-                "auto_update": True, "skipped_version": "",
-                "last_update_check": 0}
+    data = None
+    existed = False
     try:
         with open(settings_path(), encoding="utf-8") as fh:
             data = json.load(fh)
-        defaults.update({k: v for k, v in data.items() if k in defaults})
+        existed = True
     except FileNotFoundError:
         pass
     except Exception as exc:
+        existed = True
         log_app_error("settings load failed (defaults used)", exc)
-    if defaults["mode"] not in MODES:
-        defaults["mode"] = "bijoy_unicode"
-    return defaults
+    return polish.sanitize_settings(data, MODES, existed=existed)
 
 
 def save_settings(settings):
@@ -263,6 +263,16 @@ class KolomApp:
         self.tk = tk
         load_bundled_fonts()   # must run before the Tk root is created
         self.settings = load_settings()
+        apply_theme(self.settings.get("theme", "light"))
+        self.per_app = polish.PerAppMemory(
+            self.settings.get("per_app_modes") or {})
+        self._foreground_exe = ""
+        self._last_app_exe = ""
+        self._updating = False
+        self._crash_restarts = [
+            float(t) for t in
+            os.environ.get("KOLOM_RESTART_HISTORY", "").split(",")
+            if t.strip().replace(".", "", 1).isdigit()]
         self.user_words = UserWords.load(os.path.join(
             os.path.dirname(settings_path()), "user_words.json"))
         self.suggester = SuggestionEngine(
@@ -276,6 +286,10 @@ class KolomApp:
         self.events = queue.Queue()
         self.root = tk.Tk()
         self.root.withdraw()
+        # Crash watchdog (v1.8.0): a Tk callback crash logs and
+        # relaunches the app instead of leaving a dead keyboard.
+        self.root.report_callback_exception = \
+            lambda exc, val, tb: self._handle_crash(val, "UI callback")
         self.root.title(APP_NAME_BN)
         families = set(tkfont.families(self.root))
         self.font_family = next(
@@ -303,6 +317,14 @@ class KolomApp:
         self._suggestion_pos = None
         self._suggestion_painted = []
         self._suggestion_packed_count = 0
+        self._suggestion_stars = []
+        self._suggestion_accents = []
+        self._context_menu = None
+        self._menu_esc_after = None
+        self._topbar_extras = []      # widgets hidden in mini mode
+        self._topbar_widgets = []     # all bar widgets (flash/hover)
+        self._flash_after = None
+        self._settings_page = "general"
         self._last_click = None
         self._update_win = None
         self._update_busy = False
@@ -447,7 +469,7 @@ class KolomApp:
             canvas.delete("all")
             on = bool(var.get())
             self._round_rect(canvas, 1, 2, 45, 24, 11,
-                             fill=ACCENT if on else "#D1D5DB", outline="")
+                             fill=ACCENT if on else SWITCH_OFF, outline="")
             cx = 34 if on else 12
             canvas.create_oval(cx - 9, 4, cx + 9, 22, fill="white",
                                outline="")
@@ -505,14 +527,21 @@ class KolomApp:
                          name="kolom-tray").start()
         self.root.after(30, self._poll_events)
         self.root.after(20000, self._auto_update_tick)
+        self.root.after(700, self._per_app_tick)
         # Floating top bar (Bijoy Bayanno / Kontho style), shown by default.
         if self.settings.get("topbar", True):
             self.root.after(100, self._show_topbar)
-        # First run: show the settings window so the user sees it works,
-        # unless started in the background (autostart).
-        if "--background" not in sys.argv:
+        if not self.settings.get("welcome_seen", True):
+            # First run ever: 3-step welcome (v1.8.0).
+            self.root.after(400, self._show_welcome)
+        elif "--background" not in sys.argv:
+            # Manual launch: show settings so the user sees it works.
             self.root.after(300, lambda: self._open_window("settings"))
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        except Exception as exc:
+            if not self._handle_crash(exc, "main loop"):
+                raise
 
     def _cleanup_before_exit(self):
         """Best-effort shutdown of settings/voice/hook/tray.
@@ -543,6 +572,134 @@ class KolomApp:
     def quit(self):
         self._cleanup_before_exit()
         self.root.after(0, self.root.destroy)
+
+    # -- crash watchdog (v1.8.0) ---------------------------------------------
+    def _handle_crash(self, exc, label):
+        """Log the crash and relaunch the app (max 3 restarts in
+        10 minutes, never during a self-update).  True if a fresh
+        instance was spawned and this one should exit quietly."""
+        log_app_error(f"crash watchdog: {label}", exc)
+        history = polish.prune_restarts(self._crash_restarts)
+        if not polish.restart_decision(
+                history,
+                enabled=self.settings.get("crash_restart", True),
+                updating=self._updating):
+            return False
+        try:
+            import subprocess
+            history.append(time.time())
+            env = dict(os.environ)
+            env["KOLOM_RESTART_HISTORY"] = ",".join(
+                str(t) for t in history)
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable, "--background"]
+            else:
+                cmd = [sys.executable,
+                       os.path.abspath(sys.argv[0]), "--background"]
+            flags = 0
+            if sys.platform == "win32":
+                flags = (subprocess.DETACHED_PROCESS
+                         | subprocess.CREATE_NEW_PROCESS_GROUP
+                         | subprocess.CREATE_NO_WINDOW)
+            subprocess.Popen(cmd, env=env, creationflags=flags,
+                             close_fds=True)
+        except Exception as spawn_exc:
+            log_app_error("crash watchdog relaunch failed", spawn_exc)
+            return False
+        self._cleanup_before_exit()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        return True
+
+    # -- per-app mode memory (v1.8.0) -----------------------------------------
+    def _per_app_tick(self):
+        """Poll the foreground app; auto-switch to its remembered
+        mode.  700 ms is invisible to the user and costs nothing."""
+        try:
+            if self.settings.get("per_app_mode", True) \
+                    and not self.voice_engine.recording:
+                from win_hook import foreground_exe_name
+                exe = foreground_exe_name()
+                if exe and exe not in polish.IGNORED_EXES:
+                    self._last_app_exe = exe
+                    if exe != self._foreground_exe:
+                        self._foreground_exe = exe
+                        mode = self.per_app.mode_for(
+                            exe, self.controller.enabled_modes)
+                        if mode and mode != self.controller.mode:
+                            self.controller.set_mode(mode)
+                            self._on_mode_changed(mode, remember=False)
+                elif exe:
+                    self._foreground_exe = exe
+        except Exception:
+            pass
+        self.root.after(700, self._per_app_tick)
+
+    def _remember_mode_for_app(self, mode):
+        if not self.settings.get("per_app_mode", True):
+            return
+        exe = self._foreground_exe
+        if not exe or exe in polish.IGNORED_EXES:
+            # Mode changed from our own settings/menu: apply it to
+            # the app the user was last typing in.
+            exe = self._last_app_exe
+        if self.per_app.remember(exe, mode, MODES):
+            self.settings["per_app_modes"] = dict(self.per_app.map)
+            save_settings(self.settings)
+
+    # -- theme (v1.8.0) ---------------------------------------------------------
+    def _set_theme(self, name):
+        if name == CURRENT_THEME:
+            return
+        self.settings["theme"] = name
+        save_settings(self.settings)
+        apply_theme(name)
+        self._rebuild_surfaces(reopen_settings=True)
+
+    def _rebuild_surfaces(self, reopen_settings=False):
+        """Destroy every themed surface so it rebuilds with the
+        new palette; the top bar comes back if it was visible."""
+        self._hide_context_menu()
+        self._hide_dropdown()
+        for win in list(self._windows.values()):
+            try:
+                if win is not None and win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+        self._windows = {}
+        for attr in ("_indicator", "_dropdown", "_suggestion_pill",
+                     "_voice_pill", "_context_menu"):
+            win = getattr(self, attr, None)
+            try:
+                if win is not None and win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+            setattr(self, attr, None)
+        self._suggestion_state = None
+        self._suggestion_size = (0, 0)
+        self._suggestion_pos = None
+        self._suggestion_rows = []
+        self._suggestion_stars = []
+        self._suggestion_accents = []
+        self._suggestion_packed_count = 0
+        topbar_was = self._topbar is not None \
+            and self._topbar.winfo_exists() \
+            and self._topbar.winfo_viewable()
+        if self._topbar is not None and self._topbar.winfo_exists():
+            self._topbar.destroy()
+        self._topbar = None
+        self._dropdown_btn = None
+        self._mode_dot = None
+        self._mic_btn = None
+        if topbar_was or self.settings.get("topbar", True):
+            self._show_topbar()
+        self._refresh_tray()
+        if reopen_settings:
+            self._open_window("settings")
 
     # -- tray ----------------------------------------------------------------
     def _build_tray_menu(self):
@@ -683,13 +840,17 @@ class KolomApp:
             pass
         self.root.after(30, self._poll_events)
 
-    def _on_mode_changed(self, mode):
+    def _on_mode_changed(self, mode, remember=True):
         self.settings["mode"] = mode
         save_settings(self.settings)
+        if remember:
+            self._remember_mode_for_app(mode)
         self._hide_dropdown()
+        self._hide_context_menu()
         self._show_suggestions([])
         self._refresh_tray()
         self._refresh_topbar()
+        self._flash_topbar()
         if self.settings.get("indicator", True):
             self._show_indicator(mode)
         win = self._windows.get("settings")
@@ -819,6 +980,7 @@ class KolomApp:
         if self._update_win is not None and self._update_win.winfo_exists():
             self._update_win.destroy()
             self._update_win = None
+        self._updating = True   # crash watchdog must not relaunch
         try:
             # Spawns the detached helper only; the installer itself runs
             # after this process is fully gone (see updater.py).
@@ -828,6 +990,7 @@ class KolomApp:
                 f"helper spawn failed; staying on v{APP_VERSION}", exc)
             self._update_message(detailed_error(
                 "ইনস্টলার চালু করা যায়নি।", exc, log_path), error=True)
+            self._updating = False
             return False
         # Hard-exit promptly: a normal Tk quit can leave the PyInstaller
         # onefile parent/child alive and KolomKeyboard.exe locked, which
@@ -933,6 +1096,8 @@ class KolomApp:
         win.attributes("-topmost", True)
         canvas, bar, wid = self._shell(win)
         bar.configure(bg=BAR_BG)
+        extras = []          # hidden in mini mode (v1.8.0)
+        widgets = [bar]      # flash targets
 
         logo = tk.Label(bar, text="ক", font=self._f(11, True), fg="white",
                         bg=GREEN, width=2)
@@ -950,16 +1115,19 @@ class KolomApp:
             activeforeground=INK, command=self._toggle_dropdown)
         self._dropdown_btn.pack(side="left")
         self._hover(self._dropdown_btn, BAR_BG, BAR_HOVER)
+        widgets += [self._mode_dot, self._dropdown_btn]
 
         keycap = tk.Label(bar, text="F12", font=("Consolas", 8, "bold"),
-                          fg=BAR_MUTED, bg="#FAF8F2", padx=4,
-                          highlightthickness=1, highlightbackground="#D9D4C5")
+                          fg=BAR_MUTED, bg=KEYCAP_BG, padx=4,
+                          highlightthickness=1,
+                          highlightbackground=KEYCAP_BORDER)
         keycap.pack(side="left", padx=(4, 6))
-        tk.Frame(bar, bg=BORDER, width=1, height=16).pack(
-            side="left", padx=(0, 4))
+        divider = tk.Frame(bar, bg=BORDER, width=1, height=16)
+        divider.pack(side="left", padx=(0, 4))
+        extras += [keycap, divider]
 
         self._mic_btn = tk.Button(
-            bar, text="🎙", font=("Segoe UI Emoji", 10), relief="flat",
+            bar, text="◉", font=("Segoe UI Symbol", 11), relief="flat",
             bd=0, padx=5, pady=0, takefocus=0, cursor="hand2", bg=BAR_BG,
             fg=BAR_MUTED, activebackground=BAR_HOVER,
             activeforeground=RED, command=self._toggle_voice)
@@ -968,6 +1136,8 @@ class KolomApp:
             "<Enter>", lambda e: self._mic_btn.configure(bg=BAR_HOVER))
         self._mic_btn.bind(
             "<Leave>", lambda e: self._refresh_mic_btn())
+        extras.append(self._mic_btn)
+        widgets.append(self._mic_btn)
         symbols = (("⇄", "converter"), ("⌨", "chart"), ("⚙", "settings"))
         for symbol, action in symbols:
             btn = tk.Button(bar, text=symbol, font=("Segoe UI Symbol", 10),
@@ -979,6 +1149,8 @@ class KolomApp:
             btn.pack(side="left", padx=1)
             btn.bind("<Enter>", lambda e, b=btn: b.configure(bg=BAR_HOVER, fg=INK))
             btn.bind("<Leave>", lambda e, b=btn: b.configure(bg=BAR_BG, fg=BAR_MUTED))
+            extras.append(btn)
+            widgets.append(btn)
         hide = tk.Button(bar, text="—", font=self._f(10, True), relief="flat",
                          bd=0, padx=5, pady=0, takefocus=0, cursor="hand2",
                          bg=BAR_BG, fg=BAR_MUTED, activebackground=BAR_HOVER,
@@ -987,17 +1159,31 @@ class KolomApp:
         hide.pack(side="left", padx=1)
         hide.bind("<Enter>", lambda e: hide.configure(bg=BAR_HOVER, fg=INK))
         hide.bind("<Leave>", lambda e: hide.configure(bg=BAR_BG, fg=BAR_MUTED))
+        extras.append(hide)
+        widgets.append(hide)
 
         self._topbar_canvas = canvas
         self._topbar_shell = (bar, wid)
         self._topbar = win
+        self._topbar_extras = extras
+        self._topbar_widgets = widgets
+        self._apply_topbar_mini()
         self._topbar_size()
+        self._apply_topbar_opacity()
 
-        # Drag by the logo / F12 key / bar background; position remembered.
+        # Drag by the logo / F12 key / bar background; position
+        # remembered and snapped to screen edges on release.
+        # Double-click toggles mini mode; right-click opens the
+        # custom context menu (v1.8.0) from anywhere on the bar.
         for widget in (canvas, bar, logo, keycap):
             widget.bind("<ButtonPress-1>", self._topbar_drag_start)
             widget.bind("<B1-Motion>", self._topbar_drag_move)
             widget.bind("<ButtonRelease-1>", self._topbar_drag_end)
+            widget.bind("<Double-Button-1>",
+                        lambda e: self._toggle_topbar_mini())
+        for widget in [canvas, bar, logo, keycap, self._mode_dot,
+                       self._dropdown_btn] + extras:
+            widget.bind("<Button-3>", self._show_context_menu)
 
         win.update_idletasks()
         x, y = self.settings.get("topbar_x"), self.settings.get("topbar_y")
@@ -1007,6 +1193,79 @@ class KolomApp:
         win.geometry(f"+{x}+{y}")
         # Clicking the bar must never steal focus from Word/Chrome.
         self._make_no_activate(win)
+
+    def _apply_topbar_mini(self):
+        """Mini mode: only the logo, mode dot and mode name."""
+        mini = bool(self.settings.get("topbar_mini", False))
+        for widget in self._topbar_extras:
+            try:
+                if mini:
+                    widget.pack_forget()
+                elif not widget.winfo_ismapped():
+                    widget.pack(side="left", padx=1)
+            except Exception:
+                pass
+
+    def _toggle_topbar_mini(self):
+        self.settings["topbar_mini"] = not self.settings.get(
+            "topbar_mini", False)
+        save_settings(self.settings)
+        # Rebuild so pack order is exactly as designed.
+        was_visible = self._topbar is not None \
+            and self._topbar.winfo_exists() \
+            and self._topbar.winfo_viewable()
+        if self._topbar is not None and self._topbar.winfo_exists():
+            self._topbar.destroy()
+        self._topbar = None
+        if was_visible:
+            self._show_topbar()
+
+    def _apply_topbar_opacity(self):
+        if self._topbar is not None and self._topbar.winfo_exists():
+            try:
+                self._topbar.attributes(
+                    "-alpha",
+                    polish.clamp_opacity(
+                        self.settings.get("topbar_opacity", 1.0)))
+            except Exception:
+                pass
+
+    def _flash_topbar(self):
+        """Subtle green flash on mode change, fading back in
+        ~6 steps; never blocks typing."""
+        if self._topbar is None or not self._topbar.winfo_exists() \
+                or not self._topbar.winfo_viewable():
+            return
+        if self._flash_after:
+            try:
+                self.root.after_cancel(self._flash_after)
+            except Exception:
+                pass
+
+        def step(i=0):
+            if self._topbar is None or not self._topbar.winfo_exists():
+                return
+            colour = _lerp_color(SOFT, BAR_BG, i / 6)
+            for widget in self._topbar_widgets:
+                try:
+                    if widget is not self._mic_btn or \
+                            not self.voice_engine.recording:
+                        widget.configure(bg=colour)
+                except Exception:
+                    pass
+            bar, _wid = self._topbar_shell
+            canvas = self._topbar_canvas
+            canvas.delete("pill")
+            width, height = self._finish_shell(
+                canvas, bar, _wid, 17, 5, 3, fill=colour,
+                border=BAR_BORDER)
+            if i < 6:
+                self._flash_after = self.root.after(45, step, i + 1)
+            else:
+                self._flash_after = None
+                self._refresh_topbar()
+
+        step()
 
     def _topbar_size(self):
         """(Re)draw the pill background to fit the bar's current content."""
@@ -1032,6 +1291,181 @@ class KolomApp:
                 self._topbar_size()
             except Exception:
                 pass
+
+    # -- toolbar right-click menu (v1.8.0, custom, themed) -------------------
+    def _hide_context_menu(self):
+        if self._menu_esc_after:
+            try:
+                self.root.after_cancel(self._menu_esc_after)
+            except Exception:
+                pass
+            self._menu_esc_after = None
+        if self._context_menu is not None \
+                and self._context_menu.winfo_exists():
+            self._context_menu.withdraw()
+
+    def _context_menu_bounds(self):
+        win = self._context_menu
+        if win is None or not win.winfo_exists() \
+                or not win.winfo_viewable():
+            return None
+        x, y = win.winfo_x(), win.winfo_y()
+        return (x, y, x + win.winfo_width(), y + win.winfo_height())
+
+    def _menu_item(self, card, glyph, text, command, tick=False,
+                   danger=False, shortcut=""):
+        tk = self.tk
+        row = tk.Frame(card, bg=CARD, cursor="hand2", padx=10, pady=5)
+        row.pack(fill="x")
+        icon = tk.Label(row, text=glyph, font=("Segoe UI Symbol", 10),
+                        fg=RED if danger else GREEN, bg=CARD, width=2)
+        icon.pack(side="left")
+        label = tk.Label(row, text=text, font=self._f(10, tick),
+                         fg=RED if danger else INK, bg=CARD, anchor="w")
+        label.pack(side="left", fill="x", expand=True)
+        side = tk.Label(row, text="✓" if tick else shortcut,
+                        font=self._f(9, tick), fg=GREEN if tick else MUTED,
+                        bg=CARD)
+        side.pack(side="right", padx=(16, 0))
+        widgets = (row, icon, label, side)
+
+        def enter(_e):
+            for w in widgets:
+                w.configure(bg=SOFT_HOVER)
+
+        def leave(_e):
+            for w in widgets:
+                w.configure(bg=CARD)
+
+        def click(_e):
+            self._hide_context_menu()
+            command()
+
+        for w in widgets:
+            w.bind("<Enter>", enter)
+            w.bind("<Leave>", leave)
+            w.bind("<Button-1>", click)
+        return row
+
+    def _menu_separator(self, card):
+        self.tk.Frame(card, bg=BORDER, height=1).pack(
+            fill="x", padx=10, pady=4)
+
+    def _show_context_menu(self, event=None):
+        """Paper-white rounded menu with soft shadow; never steals
+        focus (no-activate), outside click / Esc closes it."""
+        tk = self.tk
+        self._hide_dropdown()
+        if self._context_menu is not None \
+                and self._context_menu.winfo_exists():
+            self._context_menu.destroy()
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        canvas, card, wid = self._shell(win)
+        card.configure(bg=CARD)
+        tk.Label(card, text="টাইপিং মোড", font=self._f(8, True),
+                 fg=MUTED, bg=CARD, anchor="w", padx=12).pack(
+                     fill="x", pady=(6, 2))
+        for mode in self._enabled_modes():
+            self._menu_item(
+                card, "●", TOPBAR_LABELS[mode],
+                (lambda m: lambda: self._topbar_choose(m))(mode),
+                tick=mode == self.controller.mode,
+                shortcut=MODE_SHORTCUTS[mode])
+        self._menu_separator(card)
+        self._menu_item(card, "◉", "ভয়েস টাইপিং", self._toggle_voice,
+                        shortcut="Ctrl+Alt+V")
+        self._menu_item(card, "⌨", "লেআউট চার্ট",
+                        lambda: self._open_window("chart"))
+        self._menu_item(card, "⇄", "কনভার্টার",
+                        lambda: self._open_window("converter"))
+        self._menu_item(card, "⚙", "সেটিংস",
+                        lambda: self._open_window("settings"))
+        self._menu_separator(card)
+        self._menu_item(
+            card, "◐",
+            "ডার্ক মোড" if CURRENT_THEME == "light" else "লাইট মোড",
+            lambda: self._set_theme(
+                "dark" if CURRENT_THEME == "light" else "light"))
+        self._menu_item(
+            card, "▭",
+            "ছোট বার" if not self.settings.get("topbar_mini")
+            else "বড় বার",
+            self._toggle_topbar_mini)
+        self._menu_item(card, "↻", "আপডেট চেক করুন",
+                        lambda: self._start_update_check(manual=True))
+        self._menu_item(card, "—", "টুলবার লুকাও",
+                        lambda: self._set_topbar_visible(False))
+        self._menu_item(card, "✕", "বন্ধ করুন", self.quit, danger=True)
+        self._menu_separator(card)
+        tk.Label(card,
+                 text=f"{APP_NAME_BN} v{APP_VERSION} · {DEVELOPER_NAME}",
+                 font=self._f(8), fg=MUTED, bg=CARD, anchor="w",
+                 padx=12).pack(fill="x", pady=(0, 7))
+        # Fixed menu width; shadow = offset rounded shape behind.
+        card.configure(width=252)
+        card.pack_propagate(False)
+        card.update_idletasks()
+        width = 252 + 16
+        height = card.winfo_reqheight() + 14
+        canvas.configure(width=width, height=height)
+        shadow = self._round_rect(canvas, 5, 6, width - 2, height - 1,
+                                  12, fill=SHADOW, outline="",
+                                  tags="pill")
+        poly = self._round_rect(canvas, 1, 1, width - 6, height - 6,
+                                12, fill=CARD, outline=BORDER,
+                                tags="pill")
+        canvas.tag_lower(poly)
+        canvas.tag_lower(shadow)
+        canvas.coords(wid, 8, 5)
+        # Position at the click, clamped/flipped inside work area.
+        if event is not None:
+            x, y = event.x_root, event.y_root
+        elif self._topbar is not None and self._topbar.winfo_exists():
+            x = self._topbar.winfo_x()
+            y = self._topbar.winfo_y() + self._topbar.winfo_height() + 4
+        else:
+            x, y = 100, 60
+        work = (0, 0, win.winfo_screenwidth(), win.winfo_screenheight())
+        try:
+            from win_hook import work_area
+            work = work_area() or work
+        except Exception:
+            pass
+        if y + height > work[3] - 4:
+            y = y - height
+        x = max(work[0] + 4, min(x, work[2] - width - 4))
+        y = max(work[1] + 4, min(y, work[3] - height - 4))
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        try:
+            win.attributes("-alpha", polish.clamp_opacity(
+                self.settings.get("topbar_opacity", 1.0)))
+        except Exception:
+            pass
+        self._context_menu = win
+        self._make_no_activate(win)
+        win.deiconify()
+        win.lift()
+        self._menu_esc_poll()
+
+    def _menu_esc_poll(self):
+        """Esc closes the menu even though it never takes focus:
+        poll the physical key while the menu is open."""
+        win = self._context_menu
+        if win is None or not win.winfo_exists() \
+                or not win.winfo_viewable():
+            self._menu_esc_after = None
+            return
+        try:
+            import ctypes
+            if ctypes.WinDLL("user32").GetAsyncKeyState(0x1B) & 0x8000:
+                self._hide_context_menu()
+                return
+        except Exception:
+            pass
+        self._menu_esc_after = self.root.after(90, self._menu_esc_poll)
 
     # -- mode dropdown menu --------------------------------------------------
     def _toggle_dropdown(self):
@@ -1119,17 +1553,28 @@ class KolomApp:
         win.attributes("-topmost", True)
         canvas, card, wid = self._shell(win)
         rows = []
+        self._suggestion_stars = []
+        self._suggestion_accents = []
         for index in range(5):
             row = tk.Frame(card, bg=CARD, cursor="hand2",
                            height=self._SUGGESTION_ROW_H)
             row.pack(fill="x")
             row.pack_propagate(False)
+            # Accent bar on the selected row (v1.8.0 polish).
+            accent = tk.Frame(row, bg=CARD, width=3)
+            accent.pack(side="left", fill="y")
             # No number labels (v1.7.0, Ehasan): just the word.
             label = tk.Label(row, text="", font=self._f(11), fg=INK,
-                             bg=CARD, anchor="w", padx=10)
+                             bg=CARD, anchor="w", padx=8)
             label.pack(side="left", fill="x", expand=True)
+            # ★ marks a word learned from the user's own typing.
+            star = tk.Label(row, text="", font=self._f(9, True),
+                            fg=GREEN, bg=CARD, padx=8)
+            star.pack(side="right")
             rows.append((row, label))
-            for widget in (row, label):
+            self._suggestion_stars.append(star)
+            self._suggestion_accents.append(accent)
+            for widget in (row, label, star, accent):
                 # Click selects+inserts; hover does NOTHING
                 # (v1.7.0: mouse over a row must not change text).
                 widget.bind("<Button-1>", (lambda i: lambda e:
@@ -1153,16 +1598,26 @@ class KolomApp:
 
     def _paint_suggestions(self, active, count, ansi):
         """Highlight update in place; rows whose paint state did
-        not change are not reconfigured at all."""
+        not change are not reconfigured at all.  Learned words
+        (from the user's own typing) carry a small ★ (v1.8.0)."""
+        internal = self.controller.current_suggestions
         for i, (row, label) in enumerate(self._suggestion_rows):
             if i >= count:
                 continue
-            state = (i == active, ansi)
+            learned = i >= 2 and i < len(internal) \
+                and self.user_words.is_learned(internal[i])
+            state = (i == active, ansi, learned)
             if self._suggestion_painted[i] == state:
                 continue
             self._suggestion_painted[i] = state
             bg = SOFT if i == active else CARD
             row.configure(bg=bg)
+            if i < len(self._suggestion_accents):
+                self._suggestion_accents[i].configure(
+                    bg=GREEN if i == active else bg)
+            if i < len(self._suggestion_stars):
+                self._suggestion_stars[i].configure(
+                    text="★" if learned else "", bg=bg)
             # ANSI dictionary rows are SutonnyMJ-encoded; row 1 is
             # raw Latin keystrokes and must stay in the normal font
             # or SutonnyMJ would render it as Bangla glyphs.  The
@@ -1229,19 +1684,25 @@ class KolomApp:
         # Size: fixed width; height only from row count.  The
         # rounded shell is redrawn only when the size changes.
         width = self._SUGGESTION_WIDTH
-        height = 34 + self._SUGGESTION_ROW_H * len(words)
+        height = 38 + self._SUGGESTION_ROW_H * len(words)
         size_changed = (width, height) != self._suggestion_size
         if size_changed:
             self._suggestion_size = (width, height)
             canvas, card, wid = self._suggestion_shell
             canvas.configure(width=width, height=height)
             canvas.delete("pill")
-            poly = self._round_rect(canvas, 0, 0, width - 1,
-                                    height - 1, 10, fill=CARD,
+            # Soft shadow: offset rounded shape behind the card
+            # (v1.8.0); the card itself sits 4px up-left of it.
+            shadow = self._round_rect(canvas, 5, 6, width - 2,
+                                      height - 1, 12, fill=SHADOW,
+                                      outline="", tags="pill")
+            poly = self._round_rect(canvas, 1, 1, width - 6,
+                                    height - 6, 12, fill=CARD,
                                     outline=BORDER, tags="pill")
             canvas.tag_lower(poly)
-            canvas.coords(wid, 10, 4)
-            card.configure(width=width - 20, height=height - 8)
+            canvas.tag_lower(shadow)
+            canvas.coords(wid, 11, 5)
+            card.configure(width=width - 24, height=height - 12)
             card.pack_propagate(False)
         # Position: follow the caret, but only actually move the
         # window when the target moved (or it was hidden/resized).
@@ -1303,8 +1764,9 @@ class KolomApp:
 
     def _on_mouse_click(self, x, y):
         self._last_click = (x, y, time.time())
-        # Close the dropdown when clicking anywhere outside it/top bar.
-        for win in (self._dropdown, self._topbar):
+        # Close dropdown / context menu when clicking outside them
+        # and outside the top bar.
+        for win in (self._dropdown, self._context_menu, self._topbar):
             if win is not None and win.winfo_exists() \
                     and win.winfo_viewable():
                 wx, wy = win.winfo_x(), win.winfo_y()
@@ -1312,6 +1774,7 @@ class KolomApp:
                         and wy <= y <= wy + win.winfo_height():
                     return
         self._hide_dropdown()
+        self._hide_context_menu()
 
     def _topbar_drag_start(self, event):
         self._topbar_drag = (event.x_root - self._topbar.winfo_x(),
@@ -1325,8 +1788,21 @@ class KolomApp:
 
     def _topbar_drag_end(self, event):
         self._topbar_drag = None
-        self.settings["topbar_x"] = self._topbar.winfo_x()
-        self.settings["topbar_y"] = self._topbar.winfo_y()
+        # Snap to screen edges when dropped near one (v1.8.0).
+        work = (0, 0, self._topbar.winfo_screenwidth(),
+                self._topbar.winfo_screenheight())
+        try:
+            from win_hook import work_area
+            work = work_area() or work
+        except Exception:
+            pass
+        x, y = polish.snap_position(
+            self._topbar.winfo_x(), self._topbar.winfo_y(),
+            self._topbar.winfo_width(), self._topbar.winfo_height(),
+            work)
+        self._topbar.geometry(f"+{x}+{y}")
+        self.settings["topbar_x"] = x
+        self.settings["topbar_y"] = y
         save_settings(self.settings)
 
     @staticmethod
@@ -1702,16 +2178,314 @@ class KolomApp:
         link.bind("<Enter>", lambda e: link.configure(fg=VIOLET))
         link.bind("<Leave>", lambda e: link.configure(fg=ACCENT))
 
-    def _build_settings(self):
+    # -- first-run welcome (v1.8.0) -------------------------------------------
+    def _show_welcome(self):
         tk = self.tk
-        win = self._new_window(f"{APP_NAME_BN} — সেটিংস", "580x760")
-        self._header(win, APP_NAME_BN,
-                     "বিজয় · প্রভাত · ফোনেটিক — এক অ্যাপেই সব বাংলা টাইপিং")
-        body = self._scrollable(win)
-        frame = tk.Frame(body, bg=BG, padx=22, pady=4)
+        win = self._windows.get("welcome")
+        if win is not None and win.winfo_exists():
+            win.deiconify()
+            win.lift()
+            win.focus_force()
+            return
+        win = self._new_window(f"{APP_NAME_BN} — স্বাগতম", "560x620")
+        win.resizable(False, False)
+        self._windows["welcome"] = win
+        self._header(win, f"{APP_NAME_BN}-তে স্বাগতম",
+                     "বাংলা টাইপিং এখন আরও সহজ — ৩ ধাপে শুরু করুন")
+        frame = tk.Frame(win, bg=BG, padx=24, pady=10)
         frame.pack(fill="both", expand=True)
+        steps = (
+            ("F12", "বাংলা ↔ ইংরেজি বদলান",
+             "যেকোনো অ্যাপে F12 চাপলেই বাংলা আর ইংরেজির মধ্যে "
+             "বদলে যাবে। উপরের ছোট বারেও মোড দেখা যাবে।"),
+            ("ক", "পছন্দের মোড বাছুন",
+             "বিজয় ইউনিকোড, বিজয় ANSI আর ইংরেজি মূল মোড। "
+             "প্রভাত ও ফোনেটিক সেটিংস থেকে চালু করা যায়। "
+             "টুলবারে ডান-ক্লিক করলেই সব অপশন পাবেন।"),
+            ("◉", "বললেই লেখা উঠবে",
+             "Ctrl+Alt+V চেপে বাংলায় বলুন — ইন্টারনেট ছাড়াই "
+             "লেখা উঠবে, অডিও আপনার PC-র বাইরে যাবে না।"),
+        )
+        for glyph, title, desc in steps:
+            outer, inner = self._card(frame, padx=16, pady=12)
+            outer.pack(fill="x", pady=5)
+            tile = tk.Label(inner, text=glyph, font=self._f(13, True),
+                            fg="white", bg=GREEN, padx=11, pady=7)
+            tile.pack(side="left")
+            texts = tk.Frame(inner, bg=CARD)
+            texts.pack(side="left", fill="x", expand=True, padx=(14, 0))
+            tk.Label(texts, text=title, font=self._f(11, True), fg=INK,
+                     bg=CARD).pack(anchor="w")
+            tk.Label(texts, text=desc, font=self._f(9), fg=MUTED,
+                     bg=CARD, wraplength=400, justify="left").pack(
+                         anchor="w")
+        again_var = tk.BooleanVar(value=True)
 
-        # --- mode cards ---------------------------------------------------
+        def close():
+            if again_var.get():
+                self.settings["welcome_seen"] = True
+                save_settings(self.settings)
+            win.destroy()
+            self._windows.pop("welcome", None)
+
+        row = tk.Frame(frame, bg=BG)
+        row.pack(fill="x", pady=(14, 0))
+        check = tk.Checkbutton(
+            row, text="আর দেখাবেন না", variable=again_var,
+            font=self._f(10), fg=INK, bg=BG, activebackground=BG,
+            selectcolor=CARD, takefocus=0, cursor="hand2")
+        check.pack(side="left")
+        self._button(row, "শুরু করুন", close, primary=True).pack(
+            side="right")
+        win.protocol("WM_DELETE_WINDOW", close)
+        self._footer(frame)
+        win.lift()
+        win.focus_force()
+
+    # -- settings export / import (v1.8.0) --------------------------------------
+    def _export_settings(self):
+        from tkinter import filedialog, messagebox
+        path = filedialog.asksaveasfilename(
+            title="সেটিংস এক্সপোর্ট",
+            defaultextension=".json",
+            initialfile="kolom-settings.json",
+            filetypes=[("JSON ফাইল", "*.json")])
+        if not path:
+            return
+        try:
+            payload = polish.export_payload(
+                self.settings, self.user_words.counts, APP_VERSION)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+            messagebox.showinfo(
+                APP_NAME_BN,
+                "সেটিংস ও শেখা শব্দ এক্সপোর্ট হয়েছে।\n" + path)
+        except Exception as exc:
+            log_path = log_app_error("settings export failed", exc)
+            messagebox.showerror(APP_NAME_BN, detailed_error(
+                "এক্সপোর্ট করা যায়নি।", exc, log_path))
+
+    def _import_settings(self):
+        from tkinter import filedialog, messagebox
+        path = filedialog.askopenfilename(
+            title="সেটিংস ইমপোর্ট",
+            filetypes=[("JSON ফাইল", "*.json")])
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8") as fh:
+                settings, words = polish.parse_import(fh.read(), MODES)
+        except ValueError as exc:
+            messagebox.showerror(APP_NAME_BN, str(exc))
+            return
+        except Exception as exc:
+            log_path = log_app_error("settings import failed", exc)
+            messagebox.showerror(APP_NAME_BN, detailed_error(
+                "ইমপোর্ট করা যায়নি।", exc, log_path))
+            return
+        self.settings = settings
+        save_settings(self.settings)
+        polish.merge_user_words(self.user_words.counts, words)
+        self.user_words.save()
+        self.per_app = polish.PerAppMemory(
+            self.settings.get("per_app_modes") or {})
+        # Apply everything live: mode, optional modes, suggestions,
+        # theme and toolbar rebuild with the imported values.
+        self.controller.set_enabled_modes(self._enabled_modes())
+        self.controller.set_suggestions_enabled(
+            self.settings.get("suggestions_enabled", True))
+        self.controller.set_mode(self.settings["mode"])
+        apply_theme(self.settings.get("theme", "light"))
+        self._rebuild_surfaces(reopen_settings=True)
+        self._on_mode_changed(self.controller.mode, remember=False)
+        messagebox.showinfo(APP_NAME_BN, "সেটিংস ইমপোর্ট হয়েছে।")
+
+    @staticmethod
+    def _bn_digits(number):
+        return str(number).translate(
+            str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯"))
+
+    def _build_settings(self):
+        """v1.8.0: left navigation, right pages —
+        সাধারণ / মোড / সাজেশন / ভয়েস / সম্পর্কে."""
+        tk = self.tk
+        win = self._new_window(f"{APP_NAME_BN} — সেটিংস", "760x700")
+        self._header(win, APP_NAME_BN,
+                     "বিজয় · প্রভাত · ফোনেটিক — এক অ্যাপেই সব বাংলা টাইপিং",
+                     height=84)
+        body = tk.Frame(win, bg=BG)
+        body.pack(fill="both", expand=True)
+        nav = tk.Frame(body, bg=NAV_BG, width=168)
+        nav.pack(side="left", fill="y")
+        nav.pack_propagate(False)
+        content = self._scrollable(body)
+        pages = {}
+        nav_buttons = {}
+
+        def show_page(name):
+            self._settings_page = name
+            for page_name, page in pages.items():
+                if page_name == name:
+                    page.pack(fill="both", expand=True)
+                else:
+                    page.pack_forget()
+            for page_name, btn in nav_buttons.items():
+                active = page_name == name
+                btn.configure(bg=SOFT if active else NAV_BG,
+                              fg=GREEN_DARK if active else INK,
+                              font=self._f(11, active))
+
+        for name, glyph, label in (
+                ("general", "⚙", "সাধারণ"), ("modes", "ক", "মোড"),
+                ("suggestions", "★", "সাজেশন"),
+                ("voice", "◉", "ভয়েস"), ("about", "●", "সম্পর্কে")):
+            btn = tk.Button(
+                nav, text=f"{glyph}  {label}", font=self._f(11),
+                relief="flat", bd=0, padx=18, pady=11, takefocus=0,
+                cursor="hand2", anchor="w", bg=NAV_BG, fg=INK,
+                activebackground=SOFT_HOVER, activeforeground=INK,
+                command=(lambda n: lambda: show_page(n))(name))
+            btn.pack(fill="x", pady=1)
+            nav_buttons[name] = btn
+            page = tk.Frame(content, bg=BG, padx=22, pady=6)
+            pages[name] = page
+        tk.Label(nav, text=f"v{APP_VERSION}\n{DEVELOPER_NAME}",
+                 font=self._f(8), fg=MUTED, bg=NAV_BG,
+                 justify="left").pack(side="bottom", anchor="w",
+                                      padx=18, pady=14)
+
+        redraws = []
+
+        # ================= সাধারণ =================
+        frame = pages["general"]
+        self._section(frame, "চেহারা ও টুলবার")
+        outer, inner = self._card(frame, padx=16, pady=8)
+        outer.pack(fill="x")
+        dark_var = tk.BooleanVar(value=CURRENT_THEME == "dark")
+        topbar_var = tk.BooleanVar(value=self.settings.get("topbar", True))
+        win._topbar_var = topbar_var
+        indicator_var = tk.BooleanVar(
+            value=self.settings.get("indicator", True))
+        mini_var = tk.BooleanVar(
+            value=self.settings.get("topbar_mini", False))
+
+        def toggle_dark():
+            self._set_theme("dark" if dark_var.get() else "light")
+
+        def toggle_indicator():
+            self.settings["indicator"] = indicator_var.get()
+            save_settings(self.settings)
+
+        def toggle_mini():
+            if bool(self.settings.get("topbar_mini", False)) \
+                    != mini_var.get():
+                self._toggle_topbar_mini()
+
+        redraws += [
+            self._switch_row(inner, "ডার্ক মোড",
+                             "টুলবার, সাজেশন, মেনু ও সেটিংস গাঢ় রঙে",
+                             dark_var, toggle_dark),
+            self._switch_row(inner, "টপ বার",
+                             "স্ক্রিনের উপরে ভাসমান মোড বার",
+                             topbar_var,
+                             lambda: self._set_topbar_visible(
+                                 topbar_var.get())),
+            self._switch_row(inner, "ছোট বার (মিনি)",
+                             "শুধু মোডের নাম · টুলবারে ডাবল-ক্লিকেও হয়",
+                             mini_var, toggle_mini),
+            self._switch_row(inner, "মোড নির্দেশক",
+                             "মোড বদলালে স্ক্রিনের কোণে ছোট পিল দেখাও",
+                             indicator_var, toggle_indicator),
+        ]
+        opacity_row = tk.Frame(inner, bg=CARD)
+        opacity_row.pack(fill="x", pady=(8, 4))
+        tk.Label(opacity_row, text="টুলবারের স্বচ্ছতা",
+                 font=self._f(10, True), fg=INK, bg=CARD).pack(
+                     anchor="w")
+        opacity_var = tk.IntVar(value=int(round(
+            polish.clamp_opacity(
+                self.settings.get("topbar_opacity", 1.0)) * 100)))
+
+        def set_opacity(_value=None):
+            self.settings["topbar_opacity"] = polish.clamp_opacity(
+                opacity_var.get() / 100)
+            save_settings(self.settings)
+            self._apply_topbar_opacity()
+
+        tk.Scale(opacity_row, from_=55, to=100, orient="horizontal",
+                 variable=opacity_var, command=set_opacity,
+                 font=self._f(8), fg=MUTED, bg=CARD, bd=0,
+                 highlightthickness=0, troughcolor=SOFT,
+                 activebackground=GREEN, sliderrelief="flat",
+                 length=260).pack(anchor="w")
+
+        self._section(frame, "আচরণ")
+        outer, inner = self._card(frame, padx=16, pady=8)
+        outer.pack(fill="x")
+        per_app_var = tk.BooleanVar(
+            value=self.settings.get("per_app_mode", True))
+        autostart_var = tk.BooleanVar(value=autostart_enabled())
+        autoupd_var = tk.BooleanVar(
+            value=self.settings.get("auto_update", True))
+        crash_var = tk.BooleanVar(
+            value=self.settings.get("crash_restart", True))
+
+        def toggle_per_app():
+            self.settings["per_app_mode"] = per_app_var.get()
+            save_settings(self.settings)
+
+        def toggle_autostart():
+            set_autostart(autostart_var.get())
+            self._refresh_tray()
+
+        def toggle_autoupd():
+            self.settings["auto_update"] = autoupd_var.get()
+            save_settings(self.settings)
+
+        def toggle_crash():
+            self.settings["crash_restart"] = crash_var.get()
+            save_settings(self.settings)
+
+        redraws += [
+            self._switch_row(
+                inner, "প্রতি-অ্যাপ মোড মনে রাখুন",
+                "Word-এ ANSI, চ্যাটে ইউনিকোড — অ্যাপ অনুযায়ী "
+                "মোড নিজে বদলে যাবে",
+                per_app_var, toggle_per_app),
+            self._switch_row(inner, "অটো-স্টার্ট",
+                             "Windows চালুর সঙ্গে কলম চালু হোক",
+                             autostart_var, toggle_autostart),
+            self._switch_row(
+                inner, "স্বয়ংক্রিয় আপডেট",
+                f"নতুন সংস্করণ এলে জানাবে · বর্তমান v{APP_VERSION}",
+                autoupd_var, toggle_autoupd),
+            self._switch_row(
+                inner, "ক্র্যাশ হলে নিজে চালু হোক",
+                "অ্যাপ হঠাৎ বন্ধ হলে লগ রেখে আবার চালু হবে",
+                crash_var, toggle_crash),
+        ]
+        btn_row = tk.Frame(inner, bg=CARD)
+        btn_row.pack(fill="x", pady=(10, 4))
+        self._button(btn_row, "এখনই আপডেট চেক করুন",
+                     lambda: self._start_update_check(manual=True)
+                     ).pack(side="left", padx=(0, 8))
+        self._button(btn_row, "স্বাগত জানালা আবার দেখুন",
+                     self._show_welcome).pack(side="left")
+
+        self._section(frame, "ব্যাকআপ",
+                      "সেটিংস ও শেখা শব্দ এক ফাইলে রাখুন বা ফেরত আনুন")
+        outer, inner = self._card(frame, padx=16, pady=12)
+        outer.pack(fill="x")
+        btn_row = tk.Frame(inner, bg=CARD)
+        btn_row.pack(fill="x")
+        self._button(btn_row, "সেটিংস এক্সপোর্ট",
+                     self._export_settings, primary=True).pack(
+                         side="left", padx=(0, 8))
+        self._button(btn_row, "সেটিংস ইমপোর্ট",
+                     self._import_settings).pack(side="left")
+
+        # ================= মোড =================
+        frame = pages["modes"]
         self._section(frame, "টাইপিং মোড",
                       "মেইন ৩টি মোড টপ বারের ড্রপডাউনে থাকে; "
                       "F12 দিয়ে বাংলা ↔ ইংরেজি বদলানো যায়")
@@ -1763,30 +2537,13 @@ class KolomApp:
         win._refresh_mode_cards = refresh_cards
         refresh_cards()
 
-        # --- toggles ---------------------------------------------------------
-        self._section(frame, "সেটিংস")
+        self._section(frame, "অতিরিক্ত মোড")
         outer, inner = self._card(frame, padx=16, pady=8)
         outer.pack(fill="x")
-
         probhat_var = tk.BooleanVar(
             value=self.settings.get("probhat_enabled", False))
         phonetic_var = tk.BooleanVar(
             value=self.settings.get("phonetic_enabled", False))
-        suggestions_var = tk.BooleanVar(
-            value=self.settings.get("suggestions_enabled", True))
-        topbar_var = tk.BooleanVar(value=self.settings.get("topbar", True))
-        win._topbar_var = topbar_var
-        indicator_var = tk.BooleanVar(
-            value=self.settings.get("indicator", True))
-        autostart_var = tk.BooleanVar(value=autostart_enabled())
-
-        def toggle_indicator():
-            self.settings["indicator"] = indicator_var.get()
-            save_settings(self.settings)
-
-        def toggle_autostart():
-            set_autostart(autostart_var.get())
-            self._refresh_tray()
 
         def toggle_optional():
             self.settings["probhat_enabled"] = probhat_var.get()
@@ -1800,55 +2557,116 @@ class KolomApp:
             if new_mode:
                 self._on_mode_changed(new_mode)
 
-        def toggle_suggestions():
-            self.settings["suggestions_enabled"] = suggestions_var.get()
-            save_settings(self.settings)
-            decision = self.controller.set_suggestions_enabled(
-                suggestions_var.get())
-            if not suggestions_var.get():
-                # Restores typed word if a preview was on screen.
-                if decision.get("jobs") and self.hook is not None:
-                    self.hook.enqueue(decision)
-                self._show_suggestions([])
-
-        autoupd_var = tk.BooleanVar(
-            value=self.settings.get("auto_update", True))
-
-        def toggle_autoupd():
-            self.settings["auto_update"] = autoupd_var.get()
-            save_settings(self.settings)
-
-        redraws = [
+        redraws += [
             self._switch_row(inner, "প্রভাত মোড",
                              "টপ বারের ড্রপডাউনে যোগ করুন", probhat_var,
                              toggle_optional),
             self._switch_row(inner, "ফোনেটিক মোড",
                              "টপ বারের ড্রপডাউনে যোগ করুন", phonetic_var,
                              toggle_optional),
-            self._switch_row(inner, "শব্দ সাজেশন",
-                             "৫ সারির তালিকা · ↑↓ লেখা বদলাবে, "
-                             "Enter সেন্ড",
-                             suggestions_var, toggle_suggestions),
-            self._switch_row(inner, "টপ বার",
-                             "স্ক্রিনের উপরে ভাসমান মোড বার", topbar_var,
-                             lambda: self._set_topbar_visible(
-                                 topbar_var.get())),
-            self._switch_row(inner, "মোড নির্দেশক",
-                             "মোড বদলালে স্ক্রিনের কোণে ছোট পিল দেখাও",
-                             indicator_var, toggle_indicator),
-            self._switch_row(inner, "অটো-স্টার্ট",
-                             "Windows চালুর সঙ্গে কলম চালু হোক",
-                             autostart_var, toggle_autostart),
-            self._switch_row(inner, "স্বয়ংক্রিয় আপডেট",
-                             f"নতুন সংস্করণ এলে জানাবে · বর্তমান v{APP_VERSION}",
-                             autoupd_var, toggle_autoupd),
         ]
-        self._button(inner, "এখনই আপডেট চেক করুন",
-                     lambda: self._start_update_check(manual=True)
-                     ).pack(anchor="w", pady=(10, 0))
-        win._refresh_switches = lambda: [r() for r in redraws]
 
-        # --- voice typing ------------------------------------------------------
+        self._section(frame, "শর্টকাট")
+        outer, inner = self._card(frame, padx=16, pady=10)
+        outer.pack(fill="x")
+        for keys, desc in SHORTCUT_ROWS:
+            row = tk.Frame(inner, bg=CARD)
+            row.pack(fill="x", pady=3)
+            tk.Label(row, text=keys, font=("Consolas", 9, "bold"),
+                     fg=INDIGO, bg=SOFT, relief="solid", bd=1,
+                     padx=8, pady=3).pack(side="left")
+            tk.Label(row, text=desc, font=self._f(10), fg=INK,
+                     bg=CARD).pack(side="left", padx=(14, 0))
+        outer, inner = self._card(frame, padx=16, pady=12,
+                                  bg=AMBER_BG, border=AMBER_BORDER)
+        outer.pack(fill="x", pady=(16, 0))
+        tk.Label(inner, text=ANSI_FONT_NOTE, font=self._f(9),
+                 fg=AMBER_TEXT, bg=AMBER_BG, wraplength=460,
+                 justify="left").pack(anchor="w")
+
+        # ================= সাজেশন =================
+        frame = pages["suggestions"]
+        self._section(frame, "শব্দ সাজেশন")
+        outer, inner = self._card(frame, padx=16, pady=8)
+        outer.pack(fill="x")
+        suggestions_var = tk.BooleanVar(
+            value=self.settings.get("suggestions_enabled", True))
+
+        def toggle_suggestions():
+            self.settings["suggestions_enabled"] = suggestions_var.get()
+            save_settings(self.settings)
+            decision = self.controller.set_suggestions_enabled(
+                suggestions_var.get())
+            if not suggestions_var.get():
+                if decision.get("jobs") and self.hook is not None:
+                    self.hook.enqueue(decision)
+                self._show_suggestions([])
+
+        redraws.append(self._switch_row(
+            inner, "শব্দ সাজেশন",
+            "৫ সারির তালিকা · ↑↓ লেখা বদলাবে, Enter সেন্ড · "
+            "শেখা শব্দে ★ চিহ্ন",
+            suggestions_var, toggle_suggestions))
+
+        self._section(frame, "শেখা শব্দ",
+                      "আপনার বেশি লেখা শব্দ সাজেশনে সবার আগে আসে")
+        outer, inner = self._card(frame, padx=16, pady=12)
+        outer.pack(fill="x")
+        learned_list = tk.Listbox(
+            inner, font=self._f(11), fg=INK, bg=CARD, bd=0,
+            highlightthickness=1, highlightbackground=BORDER,
+            selectbackground=SOFT_HOVER, selectforeground=INK,
+            activestyle="none", height=9)
+        learned_list.pack(fill="x")
+        learned_status = tk.Label(inner, text="", font=self._f(9),
+                                  fg=MUTED, bg=CARD)
+        learned_status.pack(anchor="w", pady=(6, 0))
+        learned_words = []
+
+        def refresh_learned():
+            learned_words.clear()
+            learned_list.delete(0, "end")
+            for word, count in self.user_words.sorted_words():
+                learned_words.append(word)
+                learned_list.insert(
+                    "end", f"★ {word}   ·   "
+                           f"{self._bn_digits(count)} বার")
+            total = len(learned_words)
+            learned_status.configure(
+                text=f"মোট {self._bn_digits(total)}টি শেখা শব্দ"
+                if total else "এখনো কোনো শব্দ শেখা হয়নি — লিখতে "
+                              "থাকলেই শিখবে।")
+
+        def delete_learned():
+            selection = learned_list.curselection()
+            if not selection:
+                return
+            word = learned_words[selection[0]]
+            if self.user_words.delete(word):
+                refresh_learned()
+
+        def clear_learned():
+            from tkinter import messagebox
+            if not learned_words:
+                return
+            if messagebox.askyesno(
+                    APP_NAME_BN,
+                    "সব শেখা শব্দ মুছে ফেলবেন? সাজেশন আবার "
+                    "অভিধান অনুযায়ী আসবে।"):
+                self.user_words.clear()
+                refresh_learned()
+
+        btn_row = tk.Frame(inner, bg=CARD)
+        btn_row.pack(fill="x", pady=(10, 0))
+        self._button(btn_row, "নির্বাচিত শব্দ মুছুন",
+                     delete_learned).pack(side="left", padx=(0, 8))
+        self._button(btn_row, "সব মুছুন", clear_learned).pack(
+            side="left")
+        win._refresh_learned = refresh_learned
+        refresh_learned()
+
+        # ================= ভয়েস =================
+        frame = pages["voice"]
         self._section(frame, "ভয়েস টাইপিং",
                       "বাংলায় বললেই লেখা উঠবে · Ctrl+Alt+V বা টপ বারের "
                       "মাইক বোতাম")
@@ -1875,7 +2693,7 @@ class KolomApp:
         voice_test_result = tk.Label(
             inner, text=self._voice_test_result, font=self._f(9),
             fg=INK, bg=SOFT, anchor="w", justify="left",
-            wraplength=480, padx=10, pady=6)
+            wraplength=460, padx=10, pady=6)
         if self._voice_test_result:
             voice_test_result.pack(fill="x", pady=(2, 6))
         voice_privacy = tk.Label(
@@ -1884,7 +2702,7 @@ class KolomApp:
                  "ডাউনলোডের পর ভয়েস টাইপিং সম্পূর্ণ অফলাইন।\n"
                  "কমান্ড: দাঁড়ি (।) · কমা (,) · প্রশ্ন চিহ্ন (?) · "
                  "নতুন লাইন · নতুন অনুচ্ছেদ। Esc দিলে বাতিল।",
-            font=self._f(9), fg=MUTED, bg=CARD, wraplength=480,
+            font=self._f(9), fg=MUTED, bg=CARD, wraplength=460,
             justify="left")
         voice_privacy.pack(anchor="w", pady=(2, 8))
 
@@ -1921,28 +2739,43 @@ class KolomApp:
         win._refresh_voice = refresh_voice
         refresh_voice()
 
-        # --- shortcuts ---------------------------------------------------------
-        self._section(frame, "শর্টকাট")
-        outer, inner = self._card(frame, padx=16, pady=10)
+        # ================= সম্পর্কে =================
+        frame = pages["about"]
+        self._section(frame, "সম্পর্কে")
+        outer, inner = self._card(frame, padx=18, pady=16)
         outer.pack(fill="x")
-        for keys, desc in SHORTCUT_ROWS:
-            row = tk.Frame(inner, bg=CARD)
-            row.pack(fill="x", pady=3)
-            tk.Label(row, text=keys, font=("Consolas", 9, "bold"),
-                     fg=INDIGO, bg=SOFT, relief="solid", bd=1,
-                     padx=8, pady=3).pack(side="left")
-            tk.Label(row, text=desc, font=self._f(10), fg=INK,
-                     bg=CARD).pack(side="left", padx=(14, 0))
-
-        # --- ANSI note ---------------------------------------------------------
-        outer, inner = self._card(frame, padx=16, pady=12,
-                                  bg=AMBER_BG, border=AMBER_BORDER)
-        outer.pack(fill="x", pady=(16, 0))
-        tk.Label(inner, text=ANSI_FONT_NOTE, font=self._f(9),
-                 fg=AMBER_TEXT, bg=AMBER_BG, wraplength=480,
-                 justify="left").pack(anchor="w")
-
+        tk.Label(inner, text=APP_NAME_BN, font=self._f(16, True),
+                 fg=INK, bg=CARD).pack(anchor="w")
+        tk.Label(inner, text=f"সংস্করণ v{APP_VERSION}",
+                 font=self._f(10), fg=MUTED, bg=CARD).pack(
+                     anchor="w", pady=(2, 10))
+        tk.Label(inner, text=f"ডেভেলপার: {DEVELOPER_NAME}",
+                 font=self._f(11, True), fg=INK, bg=CARD).pack(
+                     anchor="w")
+        link = tk.Label(inner, text=DEVELOPER_URL, font=self._f(10),
+                        fg=ACCENT, bg=CARD, cursor="hand2")
+        link.pack(anchor="w", pady=(2, 12))
+        link.bind("<Button-1>", lambda e: webbrowser.open(DEVELOPER_URL))
+        link.bind("<Enter>", lambda e: link.configure(fg=VIOLET))
+        link.bind("<Leave>", lambda e: link.configure(fg=ACCENT))
+        self._button(inner, "আপডেট চেক করুন",
+                     lambda: self._start_update_check(manual=True),
+                     primary=True).pack(anchor="w")
+        outer, inner = self._card(frame, padx=16, pady=12)
+        outer.pack(fill="x", pady=(14, 0))
+        tk.Label(
+            inner,
+            text="বিজয় স্টাইলে ইউনিকোড বাংলা: ি/ে/ৈ কার শব্দের "
+                 "আগে দেখায়, Backspace-ও সেই ক্রমেই মোছে। "
+                 "সাজেশন, সংখ্যার বাংলা/ইংরেজি বাছাই আর অফলাইন "
+                 "ভয়েস টাইপিংসহ।",
+            font=self._f(9), fg=MUTED, bg=CARD, wraplength=460,
+            justify="left").pack(anchor="w")
         self._footer(frame)
+
+        win._refresh_switches = lambda: [r() for r in redraws]
+        show_page(self._settings_page
+                  if self._settings_page in pages else "general")
         return win
 
     def _build_chart(self):

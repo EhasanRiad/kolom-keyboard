@@ -215,14 +215,19 @@ class KeyboardController:
         Row 1 raw English keys, row 2 exact typed Bangla word
         (selected by default), rows 3-5 dictionary suggestions
         with learned words first and the exact word excluded.
-        Shows from the first Bangla letter; with no dictionary
-        match rows 1-2 still show (Ehasan v1.6.8)."""
+        Rows 1-2 are UNCONDITIONAL while a word is being typed
+        (Ehasan v1.8.0): whatever he types -- a word with no
+        dictionary match, a lone kar/hasant (◌ি, ি, ৃ), digits,
+        mixed letters+digits, in Bijoy Unicode/ANSI, Probhat or
+        Phonetic -- row 1 shows the raw English keys and row 2
+        the exact typed Bangla.  Rows 3-5 appear only when the
+        dictionary actually matches."""
         if (not self.suggestions_enabled or self.suggester is None
                 or self.mode == "english" or self._suggestions_dismissed):
             self.current_suggestions = []
             self.suggestion_highlight = 0
             return self.current_suggestions
-        _segment, prefix = self.engine.current_word()
+        segment, prefix = self.engine.current_word()
         if _is_bangla_digits(prefix):
             # Number system (Ehasan v1.6.9): no dictionary rows.
             # Row 1 = English digits as typed, row 2 = Bangla
@@ -234,14 +239,29 @@ class KeyboardController:
             self.current_suggestions = [raw, prefix]
             self.suggestion_highlight = 1
             return self.current_suggestions
-        if not _has_bangla_letter(prefix):
+        if not segment:
+            # No active typed word (after space/punctuation):
+            # nothing to show rows 1-2 for.
             self.current_suggestions = []
             self.suggestion_highlight = 0
             return self.current_suggestions
-        words = [w for w in self.suggester.suggest(prefix, limit=3)
-                 if w != prefix]
-        raw = self.engine.current_word_raw_keys() or prefix
-        self.current_suggestions = [raw, prefix] + words[:3]
+        # The exact typed word for row 2.  Normally the Unicode
+        # prefix; for a lone pending kar/hasant the prefix is
+        # empty (◌ি strips to ""), so fall back to what is
+        # actually on screen (ANSI: decode the glyph segment).
+        typed = prefix
+        if not typed:
+            if self.mode == "bijoy_ansi":
+                from converter import bijoy_to_unicode
+                typed = bijoy_to_unicode(segment) or segment
+            else:
+                typed = segment
+        words = []
+        if _has_bangla_letter(prefix):
+            words = [w for w in self.suggester.suggest(prefix, limit=3)
+                     if w != prefix]
+        raw = self.engine.current_word_raw_keys() or typed
+        self.current_suggestions = [raw, typed] + words[:3]
         self.suggestion_highlight = 1   # typed word selected
         return self.current_suggestions
 

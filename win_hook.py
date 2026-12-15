@@ -160,6 +160,48 @@ def work_area():
     return None
 
 
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                 wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD)]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+
+
+def foreground_exe_name():
+    """Lowercase exe basename of the foreground window's process
+    (e.g. "winword.exe"), or "" when it cannot be determined.
+    Drives per-app mode memory (v1.8.0); polled, never hooked."""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        # PROCESS_QUERY_LIMITED_INFORMATION: works across integrity
+        # levels for the image name, no admin needed.
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(buf))
+            if not kernel32.QueryFullProcessImageNameW(
+                    handle, 0, buf, ctypes.byref(size)):
+                return ""
+            path = buf.value
+        finally:
+            kernel32.CloseHandle(handle)
+        return path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    except Exception:
+        return ""
+
+
 def _send_inputs(inputs):
     if not inputs:
         return
