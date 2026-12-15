@@ -890,3 +890,82 @@ class V170NoHoverNoNumbersTest(unittest.TestCase):
         src = self._app_source()
         self.assertNotIn("suggestion_number_keys", src)
         self.assertNotIn("সংখ্যা কী দিয়ে সাজেশন", src)
+
+
+class V180AlwaysRows12Test(unittest.TestCase):
+    """Ehasan v1.8.0: whatever he types, rows 1-2 always show
+    (row 1 raw English keys, row 2 exact typed Bangla), even
+    with no dictionary match; rows 3-5 only on a match."""
+
+    MODES = ("bijoy_unicode", "bijoy_ansi", "probhat", "phonetic")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.suggester = SuggestionEngine(load_words(), user_counts={})
+
+    def _ctl(self, mode):
+        return KeyboardController(mode, suggester=self.suggester)
+
+    def test_no_match_word_rows_1_2_every_mode(self):
+        for mode in self.MODES:
+            ctl = self._ctl(mode)
+            type_keys(ctl, "kkkk")     # তততত / কককক / ক্ক্ক্ক: no match
+            rows = ctl.display_suggestions()
+            self.assertEqual(len(rows), 2, mode)
+            self.assertEqual(rows[0], "kkkk", mode)   # raw English
+            self.assertTrue(rows[1], mode)            # typed Bangla
+            self.assertEqual(ctl.suggestion_highlight, 1, mode)
+
+    def test_lone_kar_rows_1_2(self):
+        # Bijoy d = pending ি-কার (◌ি, prefix empty) used to hide.
+        ctl = self._ctl("bijoy_unicode")
+        type_keys(ctl, "d")
+        self.assertEqual(ctl.display_suggestions(), ["d", "◌ি"])
+        ctl = self._ctl("bijoy_ansi")
+        type_keys(ctl, "d")
+        self.assertEqual(ctl.display_suggestions()[0], "d")
+        self.assertEqual(len(ctl.display_suggestions()), 2)
+        # Probhat i = lone ি-কার.
+        ctl = self._ctl("probhat")
+        type_keys(ctl, "i")
+        self.assertEqual(ctl.display_suggestions(), ["i", "ি"])
+
+    def test_every_single_key_shows_rows(self):
+        import string
+        for mode in self.MODES:
+            for key in string.ascii_letters + string.digits:
+                ctl = self._ctl(mode)
+                type_keys(ctl, key)
+                segment, _prefix = ctl.engine.current_word()
+                if segment:
+                    self.assertGreaterEqual(
+                        len(ctl.current_suggestions), 2,
+                        f"{mode} key {key!r} segment {segment!r}")
+                    self.assertEqual(
+                        ctl.current_suggestions[0], key,
+                        f"{mode} key {key!r}")
+
+    def test_mixed_and_digits_keep_rows(self):
+        for mode in self.MODES:
+            ctl = self._ctl(mode)
+            type_keys(ctl, "r123")
+            self.assertEqual(ctl.display_suggestions()[0], "r123", mode)
+            self.assertGreaterEqual(len(ctl.display_suggestions()), 2,
+                                    mode)
+            ctl = self._ctl(mode)
+            type_keys(ctl, "123")
+            rows = ctl.display_suggestions()
+            self.assertEqual(rows, ["123", "১২৩"], mode)
+
+    def test_match_still_adds_rows_3_to_5(self):
+        ctl = self._ctl("bijoy_unicode")
+        type_keys(ctl, "rfv")          # পার
+        rows = ctl.display_suggestions()
+        self.assertEqual(rows[:2], ["rfv", "পার"])
+        self.assertGreater(len(rows), 2)
+
+    def test_no_word_no_popup(self):
+        ctl = self._ctl("bijoy_unicode")
+        type_keys(ctl, "rfv")
+        ctl.handle_key(VK_SPACE)
+        self.assertEqual(ctl.current_suggestions, [])
