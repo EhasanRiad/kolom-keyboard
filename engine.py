@@ -695,7 +695,23 @@ def render_session(tokens, mode):
     chunks.append(current)
     out = []
     for i, chunk in enumerate(chunks):
-        out.append(render(chunk, mode, provisional=(i == len(chunks) - 1)))
+        # Literal tokens (English row-1 accept/preview, "\x01rfv")
+        # emit their text as-is wherever they sit in the chunk
+        # (e.g. after leading punctuation "(rfv").
+        group = []
+        for tok in chunk:
+            if tok.startswith("\x01"):
+                if group:
+                    out.append(render(
+                        group, mode,
+                        provisional=(i == len(chunks) - 1)))
+                    group = []
+                out.append(tok[1:])
+            else:
+                group.append(tok)
+        if group:
+            out.append(render(group, mode,
+                              provisional=(i == len(chunks) - 1)))
         if i < len(boundaries):
             out.append(boundaries[i])
     return "".join(out)
@@ -733,6 +749,9 @@ class CompositionEngine:
         self.mode = mode
         self.tokens = []
         self.emitted = ""
+        # (tokens, emitted) of the typed word while a suggestion
+        # preview (arrow-key live replace) is on screen, else None.
+        self._preview_saved = None
 
     def set_mode(self, mode):
         self.mode = mode
@@ -741,6 +760,11 @@ class CompositionEngine:
     def reset(self):
         self.tokens = []
         self.emitted = ""
+        self._preview_saved = None
+
+    @property
+    def preview_active(self):
+        return self._preview_saved is not None
 
     @property
     def active(self):
@@ -774,7 +798,155 @@ class CompositionEngine:
         """(rendered_segment, unicode_prefix) of the word being typed."""
         return current_segment(self.emitted, self.mode)
 
-    def accept_word(self, unicode_word):
+    def _chunk_token_start(self, tokens=None):
+        """Token index where the current chunk (after the last
+        space/enter/tab boundary) starts."""
+        tokens = self.tokens if tokens is None else tokens
+        cut = len(tokens)
+        while cut > 0 and tokens[cut - 1] not in BOUNDARY_TOKENS:
+            cut -= 1
+        return cut
+
+    def current_sequence(self):
+        """(rendered, unicode_text, raw_keys) of the whole typed
+        sequence since the last boundary, symbols included.
+
+        current_word() stops at punctuation, so typing (ঢ#০) left
+        an empty segment and no suggestion popup at all (Ehasan,
+        v1.8.0).  The sequence keeps every printable token --
+        letters, digits and symbols mixed -- so the popup can
+        always show row 1 raw English keys / row 2 exact typed
+        text.  ANSI rendered glyphs are decoded back to Unicode
+        for row 2.  Empty after a boundary / with no history."""
+        if not self.tokens or self.tokens[-1] in BOUNDARY_TOKENS:
+            return "", "", ""
+        chunk = self.tokens[self._chunk_token_start():]
+        if not chunk:
+            return "", "", ""
+        # Rendered sequence = emitted tail after the last boundary.
+        cut = max(self.emitted.rfind(ch) for ch in BOUNDARY_TOKENS)
+        rendered = self.emitted[cut + 1:]
+        if not rendered:
+            return "", "", ""
+        if self.mode == "bijoy_ansi":
+            from converter import bijoy_to_unicode
+            unicode_text = bijoy_to_unicode(rendered)
+        else:
+            unicode_text = rendered
+        raw = "".join(tok[1:] if tok.startswith("\x01") else tok
+                      for tok in chunk)
+        return rendered, normalize(unicode_text), raw
+
+    def current_word_raw_keys(self):
+        """Raw keystrokes typed for the current word segment.
+
+        Kontho shows these as suggestion row 1 even in Unicode mode
+        (typing r f v for পার shows "rfv").  The segment is the same
+        span current_word()/accept_word() use: tokens after the last
+        boundary, shrunk past leading punctuation until their
+        rendering is exactly the segment being replaced.  Backspace
+        pops tokens, so the raw string follows automatically; shift/
+        caps are already in the tokens as typed.
+        """
+        segment, prefix = self.current_word()
+        if not segment:
+            return ""
+        start = self._segment_token_start(segment)
+        if start is not None:
+            return "".join(
+                tok[1:] if tok.startswith("\x01") else tok
+                for tok in self.tokens[start:])
+        # History no longer lines up with the screen (e.g. dropped
+        # after accept): re-derive keystrokes for Bijoy modes, else
+        # fall back to the Bangla prefix.
+        return "".join(tokens_for_word(prefix, self.mode))
+
+    def _segment_token_start(self, segment):
+        """Token index where the current word segment starts.
+
+        Tokens before it (previous words, boundaries, leading
+        punctuation of this chunk) stay untouched when the segment
+        is replaced.  None if history no longer lines up."""
+        cut = len(self.tokens)
+        while cut > 0 and self.tokens[cut - 1] not in BOUNDARY_TOKENS:
+            cut -= 1
+        start = cut
+        while start < len(self.tokens):
+            if render_session(self.tokens[start:], self.mode) == segment:
+                return start
+            start += 1
+        return None
+
+    def _rendered_word(self, word, literal=False):
+        if literal:
+            return word
+        if self.mode == "bijoy_ansi":
+            from converter import unicode_to_bijoy
+            return unicode_to_bijoy(word)
+        return word
+
+    def preview_word(self, word, literal=False, whole_sequence=False):
+        """Live-replace the current word with a suggestion row
+        (arrow-key navigation, v1.6.8): the highlighted row's text
+        goes into the document immediately, no confirm needed.
+        The typed word's tokens/emitted are saved on first preview
+        so restore_preview() (Esc, or typing another letter) brings
+        back exactly what was typed.  With whole_sequence (symbol
+        sequences like (ঢ#০), v1.8.1) the entire chunk since the
+        last boundary is replaced, not just the word segment.
+        Returns the diff, or None."""
+        if whole_sequence:
+            segment = self.current_sequence()[0]
+            if not segment and self._preview_saved is not None:
+                # A previous preview row is on screen; its text is
+                # the emitted tail after the last boundary.
+                cut = max(self.emitted.rfind(ch)
+                          for ch in BOUNDARY_TOKENS)
+                segment = self.emitted[cut + 1:]
+        else:
+            segment, _prefix = self.current_word()
+        if not segment:
+            return None
+        if self._preview_saved is None:
+            self._preview_saved = (list(self.tokens), self.emitted)
+        rendered = self._rendered_word(word, literal)
+        old = self.emitted
+        new = old[:len(old) - len(segment)] + rendered
+        if whole_sequence:
+            # Chunk start in the SAVED tokens: tokens before the
+            # chunk never change during preview, so the same index
+            # stays valid for every arrow press.
+            start = self._chunk_token_start(self._preview_saved[0])
+        else:
+            start = self._segment_token_start(segment)
+            if start is None:
+                start = len(self.tokens)
+        word_tokens = ["\x01" + word] if literal \
+            else tokens_for_word(word, self.mode)
+        self.tokens = self.tokens[:start] + word_tokens
+        self.emitted = new
+        return compute_diff(old, new)
+
+    def restore_preview(self):
+        """Undo a live preview: typed word back on screen exactly
+        as typed.  Returns the diff, or None if not previewing."""
+        if self._preview_saved is None:
+            return None
+        tokens, emitted = self._preview_saved
+        self._preview_saved = None
+        diff = compute_diff(self.emitted, emitted)
+        self.tokens = tokens
+        self.emitted = emitted
+        return diff
+
+    def commit_preview(self):
+        """Keep the previewed word as final (Enter/Space send):
+        forget the typed original, keep preview tokens so
+        Backspace still deletes in typed/visual order."""
+        self._preview_saved = None
+
+    def accept_word(self, unicode_word, literal=False,
+                    whole_sequence=False):
         """Replace the current word with an accepted suggestion plus a
         trailing space; return (backspaces, insert) or None.
 
@@ -782,33 +954,34 @@ class CompositionEngine:
         re-tokenized in typed/visual order) so Backspace afterwards
         deletes space -> word in the same order as typed text.  If the
         rebuilt tokens would not render exactly what is on screen,
-        history is dropped instead of risking corruption."""
-        segment, _prefix = self.current_word()
+        history is dropped instead of risking corruption.
+        whole_sequence replaces the entire symbol chunk (v1.8.1)."""
+        if whole_sequence:
+            cut = max(self.emitted.rfind(ch) for ch in BOUNDARY_TOKENS)
+            segment = self.emitted[cut + 1:]
+        else:
+            segment, _prefix = self.current_word()
         if not segment:
             return None
-        if self.mode == "bijoy_ansi":
-            from converter import unicode_to_bijoy
-            rendered = unicode_to_bijoy(unicode_word)
-        else:
-            rendered = unicode_word
+        # Literal (row-1 English) stays English even in ANSI mode.
+        rendered = self._rendered_word(unicode_word, literal)
         old = self.emitted
         new = old[:len(old) - len(segment)] + rendered + " "
-        # Tokens before the current word chunk (boundaries included).
-        cut = len(self.tokens)
-        while cut > 0 and self.tokens[cut - 1] not in BOUNDARY_TOKENS:
-            cut -= 1
-        # Leading punctuation tokens of the chunk stay (e.g. "(আমা"):
-        # shrink the replaced token span until its rendering is the
-        # segment being replaced.
-        start = cut
-        while start < len(self.tokens):
-            tail = render_session(self.tokens[start:], self.mode)
-            if tail == segment:
-                break
-            start += 1
-        new_tokens = (self.tokens[:start]
-                      + tokens_for_word(unicode_word, self.mode) + [" "])
+        if whole_sequence:
+            saved = self._preview_saved[0] \
+                if self._preview_saved is not None else self.tokens
+            start = self._chunk_token_start(saved)
+        else:
+            start = self._segment_token_start(segment)
+            if start is None:
+                start = len(self.tokens)
+        if literal:
+            word_tokens = ["\x01" + unicode_word]
+        else:
+            word_tokens = tokens_for_word(unicode_word, self.mode)
+        new_tokens = self.tokens[:start] + word_tokens + [" "]
         diff = compute_diff(old, new)
+        self._preview_saved = None   # accept settles any preview
         if render_session(new_tokens, self.mode) == new:
             self.tokens = new_tokens
             self.emitted = new

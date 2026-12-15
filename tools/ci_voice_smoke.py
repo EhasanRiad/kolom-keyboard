@@ -48,7 +48,7 @@ def main():
 
     silence = np.zeros(16000, dtype=np.float32)
     text = decode(recognizer, silence)
-    print(f"silence decode: {text!r} (no crash)")
+    print("silence decode ok, chars:", len(text))
 
     wavs = sorted(glob.glob(os.path.join(folder, "**", "*.wav"),
                             recursive=True))
@@ -70,7 +70,7 @@ def main():
         if rate != 16000:
             samples = voice.convert_audio_chunk(samples, rate, np)
         text = decode(recognizer, np.ascontiguousarray(samples))
-        print(f"wav decode {os.path.basename(path)}: {text!r}")
+        print("wav decode", os.path.basename(path), "chars:", len(text))
         decoded_any = decoded_any or bool(text.strip())
     if wavs and not decoded_any:
         # Not fatal: a short/odd sample wav must not block a release,

@@ -9,7 +9,29 @@ A decision is a dict:
     suppress: bool            swallow the physical key?
     jobs:     list of tuples  ("text", str) | ("backspace", n) | ("key", vk)
     mode:     str or None     new mode if a mode switch happened
-    suggestions: list[str]    word suggestions to show now (may be [])
+    suggestions: list[str]    popup rows to show now (may be []), max 5
+                              (v1.6.8, Ehasan's spec): row 1 = raw English
+                              keystrokes typed ("rfv" for পার, even in
+                              Unicode mode), row 2 = the exact Bangla word
+                              being typed (always, even 1 letter), rows
+                              3-5 = dictionary suggestions (learned words
+                              first, exact word never duplicated).  Shows
+                              from the first Bangla letter; rows 1-2 show
+                              even with no dictionary match.  Pure-digit
+                              input (v1.6.9) shows only 2 rows: row 1 =
+                              English digits as typed ("123"), row 2 =
+                              Bangla digits ("১২৩", selected); no
+                              dictionary rows.  Digit keys always type
+                              digits (v1.7.0: no number-key selection);
+                              arrows/Tab/click select, Enter sends.
+                              Symbol sequences (v1.8.1: (ঢ#০), #, পার,)
+                              likewise show only rows 1-2 -- raw keys /
+                              exact typed sequence -- never nothing.
+    suggestion_highlight: int highlighted row index (starts at row 2,
+                              the typed word).  Arrow Up/Down moves it
+                              AND live-replaces the word in the text with
+                              the highlighted row (no confirm needed);
+                              Enter sends whatever word is in the text.
     committed:   str or None  Bangla word just committed (for learning)
     voice_toggle: bool        Ctrl+Alt+V pressed (start/stop dictation)
     voice_cancel: bool        Esc pressed while dictating (discard)
@@ -95,9 +117,33 @@ def vk_to_token(vk, shift, caps):
     return None
 
 
+def _has_bangla_letter(prefix):
+    """Popup gate: at least one real Bangla letter typed (1 letter
+    is enough, v1.6.8; bare kar/punctuation does not open)."""
+    return any("\u0985" <= ch <= "\u09b9" or "\u09dc" <= ch <= "\u09e1"
+               for ch in prefix)
+
+
+_BANGLA_DIGITS = "০১২৩৪৫৬৭৮৯"
+
+# Punctuation/symbols that end a dictionary word segment.  A typed
+# chunk containing any of these is a symbol SEQUENCE (v1.8.1), not
+# a pure word: popup shows rows 1-2 only, for the whole sequence.
+_SEQUENCE_SYMBOLS = set("।॥,.;:!?()[]{}\"'`~@#$%^&*+=<>|/\\-–—…")
+
+
+def _is_bangla_digits(prefix):
+    """Pure-digit segment (v1.6.9): every char a Bangla digit.
+    All Bangla modes already render typed digits as Bangla digits
+    (ANSI stores them as ASCII glyphs, decoded back to Bangla), so
+    the text on screen matches row 2, the selected row."""
+    return bool(prefix) and all(ch in _BANGLA_DIGITS for ch in prefix)
+
+
 def _pass():
     return {"suppress": False, "jobs": [], "mode": None,
-            "suggestions": [], "committed": None,
+            "suggestions": [], "suggestion_highlight": 0,
+            "committed": None,
             "voice_toggle": False, "voice_cancel": False}
 
 
@@ -116,8 +162,15 @@ class KeyboardController:
         self.last_bangla = mode if mode in BANGLA_MODES else "bijoy_unicode"
         self.suggester = suggester
         self.suggestions_enabled = suggestions_enabled
+        # Internal rows: [raw English keys, exact typed word,
+        # dictionary word, ...] -- Bangla rows stay Unicode;
+        # display_suggestions() encodes for ANSI mode.
         self.current_suggestions = []
+        self.suggestion_highlight = 0
         self._suggestions_dismissed = False
+        # True while the popup is the 2-row symbol-sequence popup
+        # ((ঢ#০) etc.): preview/accept replace the whole chunk.
+        self._sequence_popup = False
         self.voice_recording = False   # app sets this while dictating
 
     # -- mode switching ---------------------------------------------------
@@ -155,38 +208,222 @@ class KeyboardController:
         self._clear_suggestions()
 
     # -- word suggestions ---------------------------------------------------
+    @property
+    def _digit_popup(self):
+        """True while the 2-row number popup (123 / ১২৩) shows."""
+        rows = self.current_suggestions
+        return (len(rows) == 2 and rows[0].isascii()
+                and rows[0].isdigit() and _is_bangla_digits(rows[1]))
+
     def _clear_suggestions(self):
         self.current_suggestions = []
+        self.suggestion_highlight = 0
         self._suggestions_dismissed = False
-        self.voice_recording = False   # app sets this while dictating
+        self._sequence_popup = False
 
     def _update_suggestions(self):
+        """Rebuild the 5-row popup for the word being typed.
+
+        Row 1 raw English keys, row 2 exact typed Bangla word
+        (selected by default), rows 3-5 dictionary suggestions
+        with learned words first and the exact word excluded.
+        Rows 1-2 are UNCONDITIONAL while anything is being typed
+        (Ehasan v1.8.0, completed v1.8.1): whatever he types --
+        a word with no dictionary match, a lone kar/hasant
+        (◌ি, ি, ৃ), digits, mixed letters+digits, or a symbol
+        sequence like (ঢ#০) / # / পার, -- in Bijoy Unicode/ANSI,
+        Probhat or Phonetic, row 1 shows the raw English keys
+        and row 2 the exact typed text.  Rows 3-5 appear only
+        for a pure word the dictionary actually matches; symbol
+        sequences and pure digits show rows 1-2 only.  The popup
+        closes only at a boundary (space/enter/tab), on Esc, or
+        when the sequence is backspaced away entirely."""
         if (not self.suggestions_enabled or self.suggester is None
                 or self.mode == "english" or self._suggestions_dismissed):
             self.current_suggestions = []
+            self.suggestion_highlight = 0
+            self._sequence_popup = False
             return self.current_suggestions
-        _segment, prefix = self.engine.current_word()
-        self.current_suggestions = self.suggester.suggest(prefix)
+        seq_rendered, seq_unicode, seq_raw = \
+            self.engine.current_sequence()
+        if not seq_rendered:
+            # Nothing typed in this chunk (start / after boundary).
+            self.current_suggestions = []
+            self.suggestion_highlight = 0
+            self._sequence_popup = False
+            return self.current_suggestions
+        segment, prefix = self.engine.current_word()
+        # Symbol sequence?  The word segment stops at punctuation,
+        # so any chunk whose segment is shorter than the whole
+        # rendered sequence -- or whose text contains a symbol
+        # (ANSI segment keeps glyphs, so check the decoded text)
+        # -- is a sequence, not a pure word.  Root cause of the
+        # (ঢ#০) bug: segment was "" (trailing ")"), so the old
+        # code hid the popup entirely.
+        if segment != seq_rendered or any(
+                ch in _SEQUENCE_SYMBOLS
+                or (ch.isascii() and ch.isalpha())
+                for ch in seq_unicode):
+            self._sequence_popup = True
+            self.current_suggestions = [seq_raw or seq_unicode,
+                                        seq_unicode]
+            self.suggestion_highlight = 1   # typed sequence selected
+            return self.current_suggestions
+        self._sequence_popup = False
+        if _is_bangla_digits(prefix):
+            # Number system (Ehasan v1.6.9): no dictionary rows.
+            # Row 1 = English digits as typed, row 2 = Bangla
+            # digits (already in the text, selected by default).
+            raw = self.engine.current_word_raw_keys()
+            if not (raw and raw.isascii() and raw.isdigit()):
+                raw = "".join(str(_BANGLA_DIGITS.index(ch))
+                              for ch in prefix)
+            self.current_suggestions = [raw, prefix]
+            self.suggestion_highlight = 1
+            return self.current_suggestions
+        if not segment:
+            # No active typed word (after space/punctuation):
+            # nothing to show rows 1-2 for.
+            self.current_suggestions = []
+            self.suggestion_highlight = 0
+            return self.current_suggestions
+        # The exact typed word for row 2.  Normally the Unicode
+        # prefix; for a lone pending kar/hasant the prefix is
+        # empty (◌ি strips to ""), so fall back to what is
+        # actually on screen (ANSI: decode the glyph segment).
+        typed = prefix
+        if not typed:
+            if self.mode == "bijoy_ansi":
+                from converter import bijoy_to_unicode
+                typed = bijoy_to_unicode(segment) or segment
+            else:
+                typed = segment
+        words = []
+        if _has_bangla_letter(prefix):
+            words = [w for w in self.suggester.suggest(prefix, limit=3)
+                     if w != prefix]
+        raw = self.engine.current_word_raw_keys() or typed
+        self.current_suggestions = [raw, typed] + words[:3]
+        self.suggestion_highlight = 1   # typed word selected
         return self.current_suggestions
 
-    def accept_suggestion(self, index=0):
-        """Accept suggestion `index` (Tab / Alt+1..4 / click).
-        Returns a decision dict, or None if nothing to accept."""
+    def display_suggestions(self):
+        """Popup rows as shown.  Row 1 is the raw English
+        keystrokes in every mode (Kontho: "rfv" for পার even in
+        Unicode mode; Phonetic "amar"; ANSI likewise the typed
+        keys, not SutonnyMJ glyphs).  Rows 2-5 are Bangla,
+        ANSI-encoded in Bijoy ANSI mode."""
+        if not self.current_suggestions:
+            return []
+        if self._digit_popup or self._sequence_popup \
+                or len(self.current_suggestions) == 2:
+            # Any 2-row popup (digits, symbol sequence, or a word
+            # with no dictionary match): row 2 must SHOW the
+            # Bangla text even in ANSI mode -- encoding (ঢ#০)
+            # would give (X#0), looking like row 1, and the app
+            # paints 2-row popups in the normal font, not
+            # SutonnyMJ.  Accept/preview still encodes internally
+            # for the document.  3-5 row ANSI popups keep glyph
+            # rows (painted in SutonnyMJ).
+            return list(self.current_suggestions)
+        rows = [self.current_suggestions[0]]
+        rest = self.current_suggestions[1:]
+        if self.mode == "bijoy_ansi":
+            from converter import unicode_to_bijoy
+            rows.extend(unicode_to_bijoy(w) for w in rest)
+        else:
+            rows.extend(rest)
+        return rows
+
+    # Name used in the v1.6.4 row-1 display spec.
+    suggestion_display = display_suggestions
+
+    def set_suggestion_highlight(self, index):
+        """Move the highlight only (no text change).  True if changed.
+        Arrow keys use preview_suggestion() instead, which also
+        live-replaces the word in the text.  Mouse hover does
+        nothing (v1.7.0)."""
+        if 0 <= index < len(self.current_suggestions) \
+                and index != self.suggestion_highlight:
+            self.suggestion_highlight = index
+            return True
+        return False
+
+    def move_suggestion_highlight(self, delta):
+        if self.current_suggestions:
+            self.suggestion_highlight = (
+                self.suggestion_highlight + delta) \
+                % len(self.current_suggestions)
+        return self.suggestion_highlight
+
+    def preview_suggestion(self, index):
+        """Highlight row `index` AND live-replace the word in the
+        text with that row (Ehasan v1.6.8: arrow up/down puts the
+        word in the writing automatically, no separate select).
+        Row 1 preview inserts the raw English; row 2 restores the
+        exact typed Bangla.  Returns a decision dict, or None."""
         if not (0 <= index < len(self.current_suggestions)):
             return None
+        self.suggestion_highlight = index
         word = self.current_suggestions[index]
-        diff = self.engine.accept_word(word)
+        diff = self.engine.preview_word(
+            word, literal=(index == 0),
+            whole_sequence=self._sequence_popup)
+        jobs = [_diff_job(diff)] if diff and diff != (0, "") else []
+        return self._decision(True, jobs)
+
+    def dismiss_suggestions(self):
+        """Esc: close popup, restore the exact typed word if a
+        preview is on screen.  Typing again reopens the popup."""
+        jobs = []
+        diff = self.engine.restore_preview()
+        if diff and diff != (0, ""):
+            jobs.append(_diff_job(diff))
+        self._clear_suggestions()
+        self._suggestions_dismissed = True
+        return self._decision(True, jobs)
+
+    def set_suggestions_enabled(self, enabled):
+        """Settings toggle.  Turning off mid-preview restores the
+        typed word; returns a decision to enqueue (may be empty)."""
+        self.suggestions_enabled = enabled
+        if enabled:
+            return self._decision(True, [])
+        jobs = []
+        diff = self.engine.restore_preview()
+        if diff and diff != (0, ""):
+            jobs.append(_diff_job(diff))
+        self._clear_suggestions()
+        return self._decision(True, jobs)
+
+    def accept_suggestion(self, index=None):
+        """Accept row `index` (None = highlighted row; Tab or
+        click): word + trailing space.
+        Returns a decision dict, or None."""
+        if index is None:
+            index = self.suggestion_highlight
+        if not (0 <= index < len(self.current_suggestions)):
+            return None
+        # Row 1 is the raw English keystrokes; selecting it
+        # inserts that English text (Ehasan: "প্রথম ইংলিশ
+        # সাজেশন সিলেক্ট করলে ইংলিশই দেখাবে").
+        word = self.current_suggestions[index]
+        diff = self.engine.accept_word(
+            word, literal=(index == 0),
+            whole_sequence=self._sequence_popup)
         self._clear_suggestions()
         if diff is None:
             return None
         return {"suppress": True, "jobs": [_diff_job(diff)], "mode": None,
-                "suggestions": [], "committed": word,
+                "suggestions": [], "suggestion_highlight": 0,
+                "committed": word,
                 "voice_toggle": False, "voice_cancel": False}
 
     def _decision(self, suppress, jobs, mode=None, committed=None,
                   voice_toggle=False, voice_cancel=False):
         return {"suppress": suppress, "jobs": jobs, "mode": mode,
-                "suggestions": list(self.current_suggestions),
+                "suggestions": self.display_suggestions(),
+                "suggestion_highlight": self.suggestion_highlight,
                 "committed": committed,
                 "voice_toggle": voice_toggle,
                 "voice_cancel": voice_cancel}
@@ -209,20 +446,28 @@ class KeyboardController:
         if self.mode == "english":
             return _pass()
 
-        # Suggestion accept/dismiss keys, only while suggestions show.
+        # Suggestion keys, only while the popup shows.
         if self.current_suggestions and not ctrl:
+            if vk in (VK_UP, VK_DOWN) and not alt and not shift:
+                # Arrow moves highlight AND live-replaces the word
+                # in the text (v1.6.8); Enter then sends as-is.
+                index = self.move_suggestion_highlight(
+                    -1 if vk == VK_UP else 1)
+                return self.preview_suggestion(index)
             if vk == VK_TAB and not alt and not shift:
-                accepted = self.accept_suggestion(0)
+                accepted = self.accept_suggestion()
                 if accepted is not None:
                     return accepted
-            if alt and ord("1") <= vk <= ord("4"):
-                accepted = self.accept_suggestion(vk - ord("1"))
-                if accepted is not None:
-                    return accepted
-            if vk == VK_ESCAPE and not alt:
-                self.current_suggestions = []
-                self._suggestions_dismissed = True
+            # No number-key selection (v1.7.0, Ehasan): digit keys
+            # never pick a row -- plain/numpad digits fall through
+            # and type normally below.  Alt+digit is swallowed as
+            # a no-op so it cannot reset the composition either.
+            if alt and (ord("0") <= vk <= ord("9")
+                        or 0x60 <= vk <= 0x69):
                 return self._decision(True, [])
+            if vk == VK_ESCAPE and not alt:
+                # Esc closes and restores the exact typed word.
+                return self.dismiss_suggestions()
 
         # Any other Ctrl/Alt combo (copy, paste, menus...) passes through.
         if ctrl or alt:
@@ -234,19 +479,39 @@ class KeyboardController:
             return _pass()
 
         if vk == VK_BACK:
+            jobs = []
+            if self.engine.preview_active:
+                # Backspace acts on the typed word: preview first
+                # reverts, then the last typed token deletes.
+                diff = self.engine.restore_preview()
+                if diff and diff != (0, ""):
+                    jobs.append(_diff_job(diff))
             diff = self.engine.backspace()
             if diff is None:
                 self._clear_suggestions()
                 return _pass()
+            jobs.append(_diff_job(diff))
             self._update_suggestions()
-            return self._decision(True, [_diff_job(diff)])
+            return self._decision(True, jobs)
 
         if vk in _BOUNDARY_VK:
             if not self.engine.active:
                 return _pass()
-            # Word being committed (for learning) before the boundary.
-            _segment, word = self.engine.current_word()
+            # Word being committed (for learning): whatever word
+            # is in the text now -- the previewed row if arrows
+            # replaced it, else the typed word.  Enter sends it
+            # as-is (never accept-and-add-space, v1.6.6+).
+            if self.engine.preview_active and self.current_suggestions:
+                word = self.current_suggestions[
+                    self.suggestion_highlight]
+            elif self._sequence_popup and self.current_suggestions:
+                # Whole typed sequence (learning filters symbols
+                # out, so (ঢ#০) is never learned as a word).
+                word = self.current_suggestions[1]
+            else:
+                _segment, word = self.engine.current_word()
             committed = word if vk in (VK_SPACE, VK_RETURN) and word else None
+            self.engine.commit_preview()
             # Feeding the boundary commits the word in final form
             # (provisional ◌ is rewritten away) and keeps it in
             # history so Backspace deletes in visual order.
@@ -259,9 +524,19 @@ class KeyboardController:
         if token is None:
             return _pass()
 
+        self._suggestions_dismissed = False   # typing reopens popup
+        jobs = []
+        if self.engine.preview_active:
+            # Typing continues from the original typed word: the
+            # arrow preview is discarded, typed word restored,
+            # then the new letter applies to it (v1.6.8).
+            diff = self.engine.restore_preview()
+            if diff and diff != (0, ""):
+                jobs.append(_diff_job(diff))
         diff = self.engine.feed(token)
+        jobs.append(_diff_job(diff))
         self._update_suggestions()
-        return self._decision(True, [_diff_job(diff)])
+        return self._decision(True, jobs)
 
 
 def _diff_job(diff):

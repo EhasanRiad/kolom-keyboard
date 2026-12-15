@@ -54,77 +54,260 @@ if __name__ == "__main__":
 
 
 class UpdateHelperTests(unittest.TestCase):
-    """v1.6.1: detached helper installs only after the app has exited."""
+    """v1.6.5: self-helper (exe copy), handshake-verified spawn.
 
-    def _script(self, base):
-        return updater.build_helper_script(
-            os.path.join(base, "kolom-update-x", updater.ASSET_NAME),
-            os.path.join(base, "Programs", "KolomKeyboard",
-                         "KolomKeyboard.exe"),
-            base_dir=base)
+    The v1.6.3 PowerShell helper never ran on Ehasan's PC (its first
+    log line never appeared) yet the app hard-exited anyway.  Now the
+    helper is a copy of the app exe and the app only exits after the
+    helper's handshake marker appears.
+    """
 
-    def test_helper_waits_for_process_then_installs_and_relaunches(self):
+    def test_parse_helper_args(self):
+        parsed = updater.parse_helper_args(
+            ["--update-helper", "inst.exe", "app.exe", "u.log",
+             "i.log", "marker"])
+        self.assertEqual(parsed["installer"], "inst.exe")
+        self.assertEqual(parsed["app_exe"], "app.exe")
+        self.assertEqual(parsed["log_path"], "u.log")
+        self.assertEqual(parsed["install_log"], "i.log")
+        self.assertEqual(parsed["marker"], "marker")
+        self.assertIsNone(updater.parse_helper_args(["--background"]))
+        with self.assertRaises(updater.UpdateError):
+            updater.parse_helper_args(["--update-helper", "only-one"])
+
+    def test_installer_command_silent_and_bat(self):
+        cmd = updater.installer_command(r"C:\Temp\KolomKeyboard-Setup.exe",
+                                        r"C:\Logs\update-install.log")
+        self.assertEqual(cmd[0], r"C:\Temp\KolomKeyboard-Setup.exe")
+        for flag in ("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"):
+            self.assertIn(flag, cmd)
+        # v1.6.7: /LOG path carries NO embedded quotes.  The quoted
+        # form made Inno exit 1 instantly on Ehasan's PC (v1.6.5 ->
+        # v1.6.6, three attempts) without installing anything.
+        self.assertIn(r"/LOG=C:\Logs\update-install.log", cmd)
+        for arg in cmd:
+            self.assertNotIn('"', arg)
+        self.assertNotIn("/CLOSEAPPLICATIONS", " ".join(cmd))
+        # Retry form: silent, no /LOG at all.
+        retry = updater.installer_command(
+            r"C:\Temp\KolomKeyboard-Setup.exe")
+        self.assertIn("/VERYSILENT", retry)
+        self.assertFalse(any(a.startswith("/LOG") for a in retry))
+        # Visible fallback: no silent flags whatsoever.
+        visible = updater.installer_command(
+            r"C:\Temp\KolomKeyboard-Setup.exe", silent=False)
+        self.assertEqual(visible, [r"C:\Temp\KolomKeyboard-Setup.exe"])
+        bat = updater.installer_command("fake.bat", "i.log")
+        self.assertEqual(bat[:3], ["cmd.exe", "/c", "fake.bat"])
+        self.assertIn("/LOG=i.log", bat)
+
+    def test_wait_for_app_exit_polls_until_gone(self):
+        calls = {"n": 0}
+
+        def lister():
+            calls["n"] += 1
+            if calls["n"] < 3:
+                return [(111, "KolomKeyboard.exe"),
+                        (222, "KolomKeyboardHelper.exe"),
+                        (os.getpid(), "KolomKeyboard.exe")]
+            return [(222, "KolomKeyboardHelper.exe")]
+
         with tempfile.TemporaryDirectory() as base:
-            script = self._script(base)
-        # Waits (polling, ~60s) for every KolomKeyboard.exe to exit.
-        self.assertIn("Get-Process -Name 'KolomKeyboard'", script)
-        self.assertIn("AddSeconds(60)", script)
-        self.assertIn("Start-Sleep -Milliseconds 500", script)
-        # Silent install with Inno log, no close-applications forcing:
-        # that silently aborted when the exe was locked (v1.5.0 failure).
-        self.assertIn("/VERYSILENT", script)
-        self.assertIn("/SUPPRESSMSGBOXES", script)
-        self.assertIn("/NORESTART", script)
-        self.assertIn("/LOG=", script)
-        self.assertIn("update-install.log", script)
-        self.assertNotIn("CLOSEAPPLICATIONS", script)
-        # Installer exit code logged; app relaunched by the helper itself.
-        self.assertIn("installer exit code $exitCode", script)
-        self.assertIn("KolomKeyboard.exe", script)
-        self.assertIn("'--background'", script)
-        # Cleanup of downloaded installer and the helper script itself.
-        self.assertIn("Remove-Item -LiteralPath $installer", script)
-        self.assertIn("Remove-Item -LiteralPath $PSCommandPath", script)
-        # Install happens after the wait loop in the script.
-        self.assertLess(script.index("AddSeconds(60)"),
-                        script.index("/VERYSILENT"))
+            log = os.path.join(base, "update.log")
+            ok = updater.wait_for_app_exit(
+                wait_seconds=60, lister=lister, sleep=lambda s: None,
+                log_path=log)
+            self.assertTrue(ok)
+            with open(log, encoding="utf-8") as fh:
+                self.assertIn("KolomKeyboard.exe exited", fh.read())
 
-    def test_helper_quotes_paths_with_spaces_and_apostrophes(self):
-        script = updater.build_helper_script(
-            r"C:\Temp\kolom-update-x\KolomKeyboard-Setup.exe",
-            r"C:\Users\O'Brien User\KolomKeyboard.exe",
-            base_dir=r"C:\Users\O'Brien User\AppData\Roaming\KolomKeyboard")
-        self.assertIn(r"'C:\Users\O''Brien User\KolomKeyboard.exe'", script)
+    def test_wait_for_app_exit_timeout_logs_warning(self):
+        ticks = iter([0, 0, 100, 100])
+        with tempfile.TemporaryDirectory() as base:
+            log = os.path.join(base, "update.log")
+            ok = updater.wait_for_app_exit(
+                wait_seconds=60,
+                lister=lambda: [(111, "KolomKeyboard.exe")],
+                sleep=lambda s: None, clock=lambda: next(ticks),
+                log_path=log)
+            self.assertFalse(ok)
+            with open(log, encoding="utf-8") as fh:
+                self.assertIn("still running after 60s", fh.read())
 
-    def test_write_and_launch_helper_detached(self):
+    def test_run_helper_installs_relaunches_and_logs(self):
+        with tempfile.TemporaryDirectory() as base:
+            inst_dir = os.path.join(base, "kolom-update-abc")
+            os.makedirs(inst_dir)
+            installer = os.path.join(inst_dir, updater.ASSET_NAME)
+            with open(installer, "wb") as fh:
+                fh.write(b"x")
+            app_exe = os.path.join(base, "KolomKeyboard.exe")
+            with open(app_exe, "wb") as fh:
+                fh.write(b"x")
+            log = os.path.join(base, "update.log")
+            marker = os.path.join(base, "started.marker")
+            ran, relaunched = [], []
+
+            class Result:
+                returncode = 0
+
+            code = updater.run_update_helper(
+                installer, app_exe, log,
+                os.path.join(base, "update-install.log"), marker=marker,
+                lister=lambda: [], runner=lambda cmd: ran.append(cmd)
+                or Result(),
+                popen=lambda cmd, **kw: relaunched.append(cmd),
+                sleep=lambda s: None, platform="win32",
+                self_exe=os.path.join(base, "KolomKeyboardHelper.exe"))
+            self.assertEqual(code, 0)
+            self.assertTrue(os.path.isfile(marker))
+            self.assertEqual(ran[0][0], installer)
+            self.assertIn("/VERYSILENT", ran[0])
+            # Relaunch + self-delete cmd both spawned.
+            self.assertIn([app_exe, "--background"], relaunched)
+            self.assertFalse(os.path.exists(installer))
+            with open(log, encoding="utf-8") as fh:
+                text = fh.read()
+            for line in ("helper started", "KolomKeyboard.exe exited",
+                         "installer exit code 0", "relaunching",
+                         "helper finished"):
+                self.assertIn(line, text)
+
+    def _run_helper_with_exit_codes(self, exit_codes):
+        """Run helper with a fake installer returning exit_codes in
+        order; returns (code, installer_cmds, relaunched, log_text)."""
+        with tempfile.TemporaryDirectory() as base:
+            inst_dir = os.path.join(base, "kolom-update-xyz")
+            os.makedirs(inst_dir)
+            installer = os.path.join(inst_dir, updater.ASSET_NAME)
+            with open(installer, "wb") as fh:
+                fh.write(b"x")
+            app_exe = os.path.join(base, "KolomKeyboard.exe")
+            with open(app_exe, "wb") as fh:
+                fh.write(b"x")
+            log = os.path.join(base, "update.log")
+            cmds, relaunched, events = [], [], []
+            codes = iter(exit_codes)
+
+            class Result:
+                def __init__(self, returncode):
+                    self.returncode = returncode
+
+            def runner(cmd):
+                cmds.append(cmd)
+                events.append("installer")
+                return Result(next(codes))
+
+            def popen(cmd, **kw):
+                relaunched.append(cmd)
+                events.append("popen")
+
+            code = updater.run_update_helper(
+                installer, app_exe, log,
+                os.path.join(base, "update-install.log"),
+                lister=lambda: [], runner=runner, popen=popen,
+                sleep=lambda s: None, platform="win32",
+                self_exe=os.path.join(base, "KolomKeyboardHelper.exe"))
+            with open(log, encoding="utf-8") as fh:
+                text = fh.read()
+            return code, cmds, relaunched, events, text, installer, app_exe
+
+    def test_helper_retries_silent_without_log(self):
+        # First silent attempt fails (exit 1, as on Ehasan's PC),
+        # retry without /LOG succeeds: no visible installer needed.
+        code, cmds, relaunched, events, text, installer, app_exe = \
+            self._run_helper_with_exit_codes([1, 0])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(cmds), 2)
+        self.assertTrue(any(a.startswith("/LOG=") for a in cmds[0]))
+        for arg in cmds[0]:
+            self.assertNotIn('"', arg)
+        self.assertIn("/VERYSILENT", cmds[1])
+        self.assertFalse(any(a.startswith("/LOG") for a in cmds[1]))
+        self.assertIn("retrying without /LOG", text)
+        self.assertIn("installer exit code 1", text)
+        self.assertIn("installer exit code 0", text)
+        self.assertIn([app_exe, "--background"], relaunched)
+
+    def test_helper_falls_back_to_visible_installer(self):
+        # Both silent attempts fail -> installer launched visibly with
+        # no silent flags, waited on, and only then the app relaunched.
+        code, cmds, relaunched, events, text, installer, app_exe = \
+            self._run_helper_with_exit_codes([1, 1, 0])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(cmds), 3)
+        self.assertEqual(cmds[2], [installer])
+        self.assertIn("launching installer visibly", text)
+        # Relaunch happens strictly after the visible installer ran.
+        self.assertEqual(events[:3], ["installer"] * 3)
+        self.assertIn([app_exe, "--background"], relaunched)
+
+    def test_helper_all_attempts_fail_relaunches_old_app(self):
+        code, cmds, relaunched, events, text, installer, app_exe = \
+            self._run_helper_with_exit_codes([1, 2, 3])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(cmds), 3)
+        self.assertIn("installer exit code 3", text)
+        self.assertIn([app_exe, "--background"], relaunched)
+        self.assertIn("helper finished", text)
+
+    def test_launch_installer_handshake_success(self):
         calls = []
 
         def fake_popen(cmd, **kwargs):
             calls.append((cmd, kwargs))
+            marker = cmd[-1]
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write("123")
 
         with tempfile.TemporaryDirectory() as base:
+            fake_exe = os.path.join(base, "KolomKeyboard.exe")
+            with open(fake_exe, "wb") as fh:
+                fh.write(b"MZ fake")
             os.environ["_PYI_TEST_MARKER"] = "1"
             try:
                 helper = updater.launch_installer(
                     os.path.join(base, updater.ASSET_NAME),
-                    app_exe=os.path.join(base, "KolomKeyboard.exe"),
-                    base_dir=base, popen=fake_popen, platform="win32")
+                    app_exe=fake_exe, base_dir=base, popen=fake_popen,
+                    platform="win32", frozen=True, executable=fake_exe)
             finally:
                 del os.environ["_PYI_TEST_MARKER"]
-            self.assertTrue(os.path.exists(helper))
-            with open(helper, "rb") as fh:
-                self.assertTrue(fh.read().startswith(b"\xef\xbb\xbf"))
+            # Helper is a COPY with the helper name, not the installed exe.
+            self.assertEqual(os.path.basename(helper),
+                             "KolomKeyboardHelper.exe")
+            self.assertNotEqual(helper, fake_exe)
+            self.assertTrue(os.path.isfile(helper))
             with open(os.path.join(base, "update.log"),
                       encoding="utf-8") as fh:
-                self.assertIn("helper spawned", fh.read())
+                text = fh.read()
+            self.assertIn("helper spawned", text)
+            self.assertIn("helper handshake ok", text)
         cmd, kwargs = calls[0]
-        self.assertEqual(cmd[0], "powershell.exe")
-        self.assertIn("-File", cmd)
-        self.assertIn(helper, cmd)
+        self.assertEqual(cmd[0], helper)
+        self.assertIn("--update-helper", cmd)
+        self.assertNotIn("powershell.exe", cmd)
         self.assertNotIn("_PYI_TEST_MARKER", kwargs["env"])
         self.assertTrue(kwargs["creationflags"] & 0x00000008)  # detached
-        # The installer itself must not be launched directly any more.
-        self.assertNotIn(updater.ASSET_NAME, cmd)
+        self.assertEqual(kwargs["cwd"], os.path.dirname(helper))
+
+    def test_launch_installer_handshake_timeout_keeps_app(self):
+        ticks = iter([0, 0, 10, 10, 10])
+        with tempfile.TemporaryDirectory() as base:
+            fake_exe = os.path.join(base, "KolomKeyboard.exe")
+            with open(fake_exe, "wb") as fh:
+                fh.write(b"MZ fake")
+            with self.assertRaises(updater.UpdateError) as ctx:
+                updater.launch_installer(
+                    os.path.join(base, updater.ASSET_NAME),
+                    app_exe=fake_exe, base_dir=base,
+                    popen=lambda cmd, **kw: None,  # helper never starts
+                    platform="win32", frozen=True, executable=fake_exe,
+                    handshake_timeout=5, sleep=lambda s: None,
+                    clock=lambda: next(ticks))
+            self.assertIn("হেল্পার চালু হয়নি", str(ctx.exception))
+            with open(os.path.join(base, "update.log"),
+                      encoding="utf-8") as fh:
+                self.assertIn("handshake FAILED", fh.read())
 
     def test_log_update_appends_timestamped_lines(self):
         with tempfile.TemporaryDirectory() as base:
@@ -142,12 +325,6 @@ class UpdateHelperTests(unittest.TestCase):
         updater.hard_exit(cleanup=lambda: (_ for _ in ()).throw(
             RuntimeError("boom")), exit_func=exits.append)
         self.assertEqual(exits, [0])
-
-    def test_hard_exit_runs_cleanup_first(self):
-        order = []
-        updater.hard_exit(cleanup=lambda: order.append("cleanup"),
-                          exit_func=lambda code: order.append(code))
-        self.assertEqual(order, ["cleanup", 0])
 
 
 class SingleInstanceRetryTests(unittest.TestCase):

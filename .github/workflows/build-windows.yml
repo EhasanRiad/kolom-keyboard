@@ -1,9 +1,8 @@
 name: Build Kolom Keyboard (Windows)
 
 on:
-  push:
-    branches: [main, master]
-    tags: ["v*"]
+  # Auto-build OFF (Ehasan 2026-12-16): commits do not build.
+  # Build manually: Actions -> Build Kolom Keyboard -> Run workflow.
   workflow_dispatch:
 
 permissions:
@@ -12,6 +11,9 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -40,10 +42,30 @@ jobs:
           $report = Join-Path $env:TEMP 'kolom-selftest.txt'
           if (Test-Path $report) { Get-Content $report }
           if ($proc.ExitCode -ne 0) { Write-Host "self-test exit $($proc.ExitCode)"; exit 1 }
+      - name: Smoke test update helper (fake installer)
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:TEMP 'kolom-ci-helper'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $fake = Join-Path $dir 'fake-installer.bat'
+          Set-Content -LiteralPath $fake -Value '@echo off' -Encoding ascii
+          Add-Content -LiteralPath $fake -Value 'exit /b 0' -Encoding ascii
+          $log = Join-Path $dir 'update.log'
+          $ilog = Join-Path $dir 'update-install.log'
+          $marker = Join-Path $dir 'started.marker'
+          $appExe = Join-Path $dir 'NoSuchApp.exe'
+          $proc = Start-Process -FilePath dist/KolomKeyboard.exe -ArgumentList @('--update-helper', $fake, $appExe, $log, $ilog, $marker) -Wait -PassThru
+          if (Test-Path $log) { Get-Content $log }
+          if ($proc.ExitCode -ne 0) { Write-Host "helper exit $($proc.ExitCode)"; exit 1 }
+          $text = Get-Content $log -Raw
+          foreach ($need in @('helper started', 'installer exit code 0', 'helper finished')) {
+            if ($text -notlike "*$need*") { Write-Host "missing log line: $need"; exit 1 }
+          }
+          if (-not (Test-Path $marker)) { Write-Host 'handshake marker missing'; exit 1 }
       - name: Smoke test live updater fetch
         shell: pwsh
         run: |
-          python -c "import updater; info = updater.fetch_latest('EhasanRiad/kolom-keyboard'); print(info); assert info['version'] and info['url'].startswith('https://github.com/') and info['url'].endswith('KolomKeyboard-Setup.exe')"
+          python -c "import updater; info = updater.fetch_latest('EhasanRiad/kolom-keyboard'); print(info['version'], info['url']); assert info['version'] and info['url'].startswith('https://github.com/') and info['url'].endswith('KolomKeyboard-Setup.exe')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Cache voice model
         uses: actions/cache@v4
@@ -70,6 +92,80 @@ jobs:
           & $iscc "/DMyAppVersion=$version" kolom.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item dist-installer/KolomKeyboard-Setup.exe ./KolomKeyboard-Setup.exe -Force
+      # REAL silent-install smoke: run the built Setup.exe exactly as
+      # the update helper does (args from updater.installer_command,
+      # incl. /LOG=<path>) plus /DIR=<temp>\KolomTest.  This is the
+      # proof that was missing when /LOG="..." (embedded quotes) made
+      # Inno exit 1 on the user's PC without installing.  The silent
+      # [Run] entry launches the installed app --background; the
+      # finally block always kills it and cleans the test folder.
+      - name: Smoke test real silent install (Setup.exe as helper runs it)
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          # Kill strays from earlier smokes: a running KolomKeyboard.exe
+          # (mutex / locked exe) can make Inno wait forever.
+          Get-Process -Name 'KolomKeyboard' -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 1
+          $dir = Join-Path $env:TEMP 'kolom-ci-real-install'
+          if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
+          $installDir = Join-Path $dir 'KolomTest'
+          New-Item -ItemType Directory -Force $installDir | Out-Null
+          $ilog = Join-Path $dir 'update-install.log'
+          # Installer built by the Inno step above: kolom.iss writes to
+          # dist-installer\, copied to repo root for the Release upload.
+          if (-not (Test-Path ./KolomKeyboard-Setup.exe)) {
+            Write-Host 'KolomKeyboard-Setup.exe missing at repo root'; exit 1
+          }
+          $env:KOLOM_SETUP = (Resolve-Path ./KolomKeyboard-Setup.exe).Path
+          $env:KOLOM_ILOG = $ilog
+          $cmdJson = python -c "import json, os, updater; print(json.dumps(updater.installer_command(os.environ['KOLOM_SETUP'], os.environ['KOLOM_ILOG'])))"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cmd = @($cmdJson | ConvertFrom-Json)
+          $setupExe = $cmd[0]
+          # Helper args verbatim, plus /DIR and /TASKS= (no task prompts).
+          $setupArgs = @($cmd[1..($cmd.Count - 1)]) + "/DIR=$installDir" + '/TASKS='
+          Write-Host "installer: $setupExe"
+          Write-Host "args: $($setupArgs -join ' ')"
+          foreach ($a in $setupArgs) {
+            if ($a.Contains('"')) { Write-Host "embedded quote in arg: $a"; exit 1 }
+          }
+          $failed = $null
+          try {
+            # NOT Start-Process -Wait: it waits on the whole process
+            # tree, and the silent [Run] entry launches the tray app
+            # (--background, runs forever) -> step hung 10+ min in
+            # run #21. Wait only on the installer process, hard cap.
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $setupExe
+            $psi.UseShellExecute = $false
+            foreach ($a in $setupArgs) { $psi.ArgumentList.Add($a) }
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            if (-not $proc.WaitForExit(120000)) {
+              Write-Host 'silent install TIMED OUT after 120s; killing installer tree'
+              try { $proc.Kill($true) } catch { }
+              Get-Process -Name 'KolomKeyboard','KolomKeyboard-Setup' -ErrorAction SilentlyContinue |
+                Format-Table Id, ProcessName, StartTime | Out-String | Write-Host
+              if (Test-Path $ilog) { Get-Content $ilog -Tail 60 }
+              throw 'silent install timed out after 120s'
+            }
+            Write-Host "installer exit code $($proc.ExitCode)"
+            if (Test-Path $ilog) { Get-Content $ilog -Tail 40 }
+            if ($proc.ExitCode -ne 0) { throw "silent install exit $($proc.ExitCode)" }
+            $installedExe = Join-Path $installDir 'KolomKeyboard.exe'
+            if (-not (Test-Path $installedExe)) { throw "installed exe missing: $installedExe" }
+            if (-not (Test-Path $ilog)) { throw "install log missing: $ilog" }
+            Write-Host "real silent install OK: $installedExe"
+          } catch {
+            $failed = $_
+          } finally {
+            Get-Process -Name 'KolomKeyboard' -ErrorAction SilentlyContinue |
+              Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+            Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          if ($failed) { Write-Host "real silent install smoke FAILED: $failed"; exit 1 }
       # Publish straight to a GitHub Release. No artifact upload step
       # (artifact storage quota must never block a release).
       # Re-pushing the same version replaces the installer on that release.
@@ -89,20 +185,110 @@ jobs:
 
           **ডাউনলোড:** নিচের ``KolomKeyboard-Setup.exe`` ইনস্টল করুন।
 
-          নতুন v1.6.3:
-          - **আপডেট চেক ফিক্স:** অ্যাপের ভেতর থেকে আপডেট চেক ব্যর্থ হওয়ার
-            সমস্যা ঠিক করা হয়েছে — এখন certifi CA বান্ডল দিয়ে নিরাপদ
-            সংযোগ, ৩ বার retry, GitHub API না পেলে বিকল্প রিলিজ ফিড
-            থেকে চেক। তবু ব্যর্থ হলে popup-এ আসল কারণ (rate limit /
-            SSL / timeout / DNS) ও update.log-এর পথ দেখাবে।
-          - **ভয়েস লং-সেশন ফিক্স:** কিছুক্ষণ চলার পর ভয়েস থেমে
-            যাওয়ার সমস্যা ঠিক করা হয়েছে — প্রতিটি বাক্যের পর নতুন
-            stream, অডিও queue সীমিত, নীরবতায় অটো-স্টপ এখন
-            ২ মিনিটে ও বন্ধ হলে নোটিশ দেখাবে।
-          - **বিল্ড যাচাই:** প্রতিটি রিলিজের আগে CI-তে তৈরি exe-র
-            self-test, live আপডেট চেক ও আসল ভয়েস মডেল দিয়ে
-            recognizer টেস্ট পাস করতে হয়।
-          - v1.6.2 ভয়েস ফিক্সসহ আগের সব ফিচার আগের মতোই আছে।
+          নতুন v1.8.1 — চিহ্নসহ লেখায়ও সাজেশন:
+          - (ঢ#০) জাতীয় লেখায় আগে সাজেশন আসত না, ঠিক হয়েছে।
+            এখন শুধু চিহ্ন (#), শব্দ+চিহ্ন (পার,), সংখ্যা+চিহ্ন
+            (১.৫, +৮৮০) — যা-ই লিখুন, ১ নম্বরে টাইপ করা
+            ইংরেজি কী আর ২ নম্বরে হুবহু লেখা বাংলা সবসময়
+            দেখাবে। ↑↓ চাপলে পুরো লেখা বদলে যাবে, Enter
+            সেন্ড, Esc ফেরত। খাঁটি শব্দে ৩-৫ সারি আগের মতোই।
+          আগের v1.8.0 — প্রোডাকশন পলিশ:
+          - টুলবারে ডান-ক্লিক করলেই নতুন সুন্দর মেনু: মোড
+            তালিকা (টিক চিহ্নসহ), ভয়েস, লেআউট চার্ট,
+            কনভার্টার, সেটিংস, ডার্ক মোড, ছোট বার, আপডেট
+            চেক, টুলবার লুকাও, বন্ধ করুন।
+          - যা-ই লিখুন, সাজেশনের ১ নম্বরে টাইপ করা ইংরেজি
+            কী আর ২ নম্বরে লেখা বাংলা শব্দ সবসময় দেখাবে —
+            অভিধানে মিল না থাকলেও। ৩-৫ সারি শুধু মিল
+            থাকলে। নিজের শেখা শব্দে ★ চিহ্ন থাকবে।
+          - টুলবার ধারে আটকায় (snap), ডাবল-ক্লিকে ছোট বার,
+            মোড বদলালে হালকা ঝলক, স্বচ্ছতা সেটিংসে।
+          - সেটিংস নতুন সাজে: বামে মেনু, ডানে অপশন
+            (সাধারণ/মোড/সাজেশন/ভয়েস/সম্পর্কে)। শেখা শব্দ
+            দেখা/মোছা, সেটিংস এক্সপোর্ট/ইমপোর্ট করা যায়।
+          - ডার্ক মোড, প্রতি-অ্যাপ মোড মনে রাখা (Word-এ ANSI,
+            চ্যাটে ইউনিকোড নিজে বদলাবে), প্রথমবার স্বাগত
+            জানালা, ক্র্যাশ হলে নিজে আবার চালু।
+          নতুন v1.7.0 — সাজেশন সরল, সংখ্যার পপআপ বাগফিক্স:
+          - মাউস কোনো সাজেশনের উপর নিলে লেখা আর বদলাবে না;
+            ক্লিক করলেই শুধু বসবে।
+          - সাজেশনের সারিতে নম্বর লেবেল (১. ২. ৩.) নেই,
+            শুধু শব্দ/সংখ্যা দেখাবে।
+          - সংখ্যা কী (1-5 বা Alt+1..5) চাপলে সাজেশন বসবে না,
+            সংখ্যাই টাইপ হবে। বাছাই শুধু ↑↓, Tab, ক্লিক;
+            Enter = সেন্ড, Esc = টাইপ করা শব্দে ফেরত।
+          - শব্দের সাজেশনের পর সংখ্যা লিখলে পুরোনো অভিধানের
+            সারি থেকে যেত, সংখ্যার সারি কেটে যেত — ঠিক হয়েছে।
+            এখন 1111 লিখলে ঠিক ২ সারি: 1111 / ১১১১।
+          - পর্দার নিচে জায়গা না থাকলে সাজেশন কার্সরের
+            পুরোপুরি উপরে উঠবে, কোনো সারি কাটবে না।
+          আগের v1.6.9 — সংখ্যায়ও একই সিস্টেম, সাজেশন আরও স্মুথ:
+          - সংখ্যা লিখলে অভিধানের সাজেশন আসবে না, মাত্র ২ সারি:
+            ১ নম্বরে ইংরেজি সংখ্যা যেমন টাইপ করেছেন (123),
+            ২ নম্বরে বাংলা সংখ্যা (১২৩) এবং সেটাই সিলেক্ট করা
+            থাকবে। ↑↓ চাপলে লেখায় ইংরেজি/বাংলা সংখ্যা বদলে
+            যাবে, Enter চাপলে সেন্ড। সংখ্যা টাইপ করে গেলে
+            (মোবাইল নম্বর) সারি দুটো সাথে সাথে বড় হবে;
+            বাছতে ↑↓/Tab/ক্লিক (v1.7.0 থেকে Alt+সংখ্যা নয়)।
+          - জোরে লিখলে সাজেশন আর কাঁপবে না: পপআপের জানালা
+            এখন একবার তৈরি হয়ে একই জায়গায় আপডেট হয়, প্রতি
+            অক্ষরে নতুন করে তৈরি হয় না।
+          আগের v1.6.8 — সাজেশন নতুন নিয়মে:
+          - সাজেশন এখন মোট ৫ সারি, প্রথম অক্ষর লিখলেই আসে।
+            ১ নম্বরে টাইপ করা ইংরেজি কী (পার লিখলে rfv),
+            ২ নম্বরে যে শব্দ লিখছেন হুবহু সেটাই (১ অক্ষর হলেও)
+            এবং সেটাই সিলেক্ট করা থাকে, ৩-৫ নম্বরে অক্ষর
+            অনুযায়ী অভিধানের সাজেশন (নিজের বেশি লেখা শব্দ
+            আগে)। অভিধানে মিল না থাকলেও ১-২ সারি দেখাবে।
+          - ↑↓ চাপলেই ওই সারির শব্দ লেখায় সরাসরি বসে যাবে —
+            আলাদা সিলেক্ট করতে হবে না। ২ নম্বরে ফিরলে টাইপ
+            করা শব্দ, ১ নম্বরে গেলে ইংরেজি বসবে।
+          - Enter = মেসেজ সেন্ড (লেখায় যে শব্দ আছে সেটাই
+            যাবে)। Tab/ক্লিকে শব্দ স্পেসসহ বসবে, Esc-তে
+            টাইপ করা শব্দে ফিরবে।
+          আগের v1.6.7:
+          - **আপডেটার ফিক্স:** v1.6.5 থেকে ইন-অ্যাপ আপডেটে ইনস্টলার
+            শুরু হয়েই বন্ধ হয়ে যেত (পুরোনো সংস্করণই থেকে যেত) —
+            ইনস্টলারের লগ আর্গুমেন্টে বাড়তি উদ্ধৃতি চিহ্নই কারণ ছিল,
+            ঠিক করা হয়েছে। নীরব ইনস্টল তবু ব্যর্থ হলে আবার চেষ্টা
+            হবে, তাতেও না হলে ইনস্টলার চোখের সামনে খুলবে যাতে হাতে
+            শেষ করা যায়। রিলিজের আগে CI এখন আসল ইনস্টলার নীরবে
+            ইনস্টল করেও পরীক্ষা করে।
+          - **v1.6.5 বা আগের থেকে একবার হাতে
+            KolomKeyboard-Setup.exe ইনস্টল করুন** (ভাঙা আপডেটারটা
+            ওই সংস্করণে); v1.6.7 থেকে আপডেট অ্যাপের ভেতর থেকেই হবে।
+          আগের v1.6.6:
+          - **বড় শব্দভান্ডার:** প্রায় ৪৪ হাজার বাংলা শব্দে সাজেশন,
+            আপনার বেশি লেখা শব্দ শিখে সবার আগে দেখাবে।
+          - সাজেশনের ১ নম্বর ইংরেজি সারি বাছলে ইংরেজিই বসবে।
+          - **Enter এখন সরাসরি মেসেজ সেন্ড** — সাজেশন বসাবে না,
+            Tab দিয়ে সাজেশন বসবে।
+          - অটো-বিল্ড বন্ধ: commit-এ বিল্ড হবে না, Actions থেকে
+            হাতে Run workflow দিলে রিলিজ হবে।
+          আগের v1.6.5:
+          - **আপডেটার self-helper ফিক্স:** PowerShell হেল্পার বাদ —
+            এখন অ্যাপ নিজের exe-র কপি হেল্পার হিসেবে চালায় এবং
+            হেল্পার চালু হওয়া নিশ্চিত হয়েই অ্যাপ বন্ধ হয় (চালু না
+            হলে অ্যাপ বন্ধ হবে না, কারণ জানাবে)। v1.6.4 বা আগের
+            থেকে এলে **এই একবার হাতে KolomKeyboard-Setup.exe
+            ইনস্টল করুন** (v1.6.7-এর নোট দেখুন)।
+          আগের v1.6.4:
+          - **কণ্ঠ-স্টাইল শব্দ সাজেশন:** লিখতে লিখতেই কার্সরের নিচে
+            ১–৯ নম্বরযুক্ত তালিকা — ১ নম্বরে টাইপ করা ইংরেজি কী (rfv),
+            ২ নম্বর থেকে অভিধানের শব্দ (হাইলাইট ২ নম্বরে)। ↑↓ দিয়ে
+            বাছাই, Tab/Enter বা সরাসরি 1–9 চাপলেই শব্দ বসবে,
+            Esc দিলে লুকাবে (আবার লিখলেই ফিরবে)। মাউস ঘোরালে
+            হাইলাইট সরবে, ক্লিকে বসবে। সেটিংসে "সংখ্যা কী দিয়ে
+            সাজেশন" বন্ধ করলে সংখ্যা স্বাভাবিকভাবে টাইপ হবে
+            (Alt+1..9 তখনও চলবে)।
+          - **দোকান/চ্যাটের শব্দ:** পারফিউম, অর্ডার, ডেলিভারি,
+            বিকাশ, ক্যাশ, পেমেন্ট, পার্সেল ইত্যাদি সাজেশনে আগে আসবে।
+          - v1.6.3 থেকে এই আপডেট অ্যাপের ভেতর থেকেই আসার কথা —
+            এটাই নতুন আপডেটারের প্রথম পরীক্ষা।
+          আগের v1.6.3:
+          - আপডেট চেক ফিক্স (certifi SSL, retry, বিকল্প রিলিজ ফিড,
+            ব্যর্থ হলে আসল কারণ) ও ভয়েস লং-সেশন ফিক্স (কিছুক্ষণ
+            চলার পর থেমে যাওয়া)।
           আগের v1.6.2:
           - **ভয়েস স্টার্টআপ ফিক্স:** মাইক থেকে প্রথম audio chunk এলেই
             ভয়েস বন্ধ হয়ে যাওয়ার বাগ ঠিক করা হয়েছে। মডেল লোড ও

@@ -117,6 +117,9 @@ class GUITHREADINFO(ctypes.Structure):
 user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD,
                                     ctypes.POINTER(GUITHREADINFO)]
 user32.GetGUIThreadInfo.restype = wintypes.BOOL
+user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT,
+                                         ctypes.c_void_p, wintypes.UINT]
+user32.SystemParametersInfoW.restype = wintypes.BOOL
 
 
 def caret_screen_pos():
@@ -139,9 +142,82 @@ def caret_screen_pos():
         point = wintypes.POINT(rect.left, rect.bottom)
         if not user32.ClientToScreen(info.hwndCaret, ctypes.byref(point)):
             return None
-        return point.x, point.y
+        top = point.y - max(rect.bottom - rect.top, 1)
+        return point.x, point.y, top
     except Exception:
         return None
+
+
+def work_area():
+    """(left, top, right, bottom) of the screen work area --
+    excludes the taskbar, so popups never clip under it."""
+    try:
+        rect = wintypes.RECT()
+        if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+            return rect.left, rect.top, rect.right, rect.bottom
+    except Exception:
+        pass
+    return None
+
+
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                 wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD)]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+
+
+_exe_cache = [None, ""]     # [hwnd, exe]: skip OpenProcess if unchanged
+
+
+def boost_current_thread():
+    """Slightly raise the calling thread's priority so key handling
+    stays instant even when the PC is busy.  Best effort."""
+    try:
+        kernel32.GetCurrentThread.restype = wintypes.HANDLE
+        kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+        kernel32.SetThreadPriority(kernel32.GetCurrentThread(), 1)
+    except Exception:
+        pass
+
+
+def foreground_exe_name():
+    """Lowercase exe basename of the foreground window's process
+    (e.g. "winword.exe"), or "" when it cannot be determined.
+    Drives per-app mode memory (v1.8.0); polled, never hooked."""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        if _exe_cache[0] == hwnd and _exe_cache[1]:
+            return _exe_cache[1]
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        # PROCESS_QUERY_LIMITED_INFORMATION: works across integrity
+        # levels for the image name, no admin needed.
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(buf))
+            if not kernel32.QueryFullProcessImageNameW(
+                    handle, 0, buf, ctypes.byref(size)):
+                return ""
+            path = buf.value
+        finally:
+            kernel32.CloseHandle(handle)
+        exe = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        _exe_cache[0], _exe_cache[1] = hwnd, exe
+        return exe
+    except Exception:
+        return ""
 
 
 def _send_inputs(inputs):
@@ -224,6 +300,7 @@ class HookService:
 
     # -- output worker ------------------------------------------------------
     def _worker(self):
+        boost_current_thread()
         while True:
             job = self.jobs.get()
             if job is None:
@@ -264,6 +341,7 @@ class HookService:
                     except Exception:
                         decision = {"suppress": False, "jobs": [],
                                     "mode": None, "suggestions": [],
+                                    "suggestion_highlight": 0,
                                     "committed": None,
                                     "voice_toggle": False,
                                     "voice_cancel": False}
@@ -272,7 +350,9 @@ class HookService:
                     if decision.get("committed") and self.on_commit:
                         self.on_commit(decision["committed"])
                     if self.on_suggestions is not None:
-                        self.on_suggestions(decision.get("suggestions") or [])
+                        self.on_suggestions(
+                            decision.get("suggestions") or [],
+                            decision.get("suggestion_highlight", 0))
                     if decision["mode"]:
                         self.on_mode_change(decision["mode"])
                     if decision.get("voice_toggle") and self.on_voice_toggle:
@@ -329,6 +409,7 @@ class HookService:
                          name="kolom-hook").start()
 
     def _run(self):
+        boost_current_thread()
         self._thread_id = kernel32.GetCurrentThreadId()
         module = kernel32.GetModuleHandleW(None)
         self._kb_hook = user32.SetWindowsHookExW(
