@@ -27,6 +27,13 @@ MODE_COLORS = {
     "probhat": (13, 148, 136),       # teal
     "phonetic": (22, 163, 74),       # green
 }
+TOPBAR_LABELS = {
+    "english": "ইংরেজি",
+    "bijoy_unicode": "বিজয় ইউনিকোড",
+    "bijoy_ansi": "বিজয় ANSI",
+    "probhat": "প্রভাত",
+    "phonetic": "ফোনেটিক",
+}
 SHORTCUTS_TEXT = (
     "F12 — ইংরেজি ↔ বাংলা টগল\n"
     "Ctrl+Alt+E — ইংরেজি        Ctrl+Alt+U — বিজয় (ইউনিকোড)\n"
@@ -46,7 +53,8 @@ def settings_path():
 
 
 def load_settings():
-    defaults = {"mode": "bijoy_unicode", "indicator": True}
+    defaults = {"mode": "bijoy_unicode", "indicator": True,
+                "topbar": True, "topbar_x": None, "topbar_y": None}
     try:
         with open(settings_path(), encoding="utf-8") as fh:
             data = json.load(fh)
@@ -133,6 +141,9 @@ class KolomApp:
         self._windows = {}
         self._indicator = None
         self._indicator_after = None
+        self._topbar = None
+        self._topbar_buttons = {}
+        self._topbar_drag = None
         self.tray = None
         self.hook = None
 
@@ -152,6 +163,9 @@ class KolomApp:
         threading.Thread(target=self._run_tray, daemon=True,
                          name="kolom-tray").start()
         self.root.after(80, self._poll_events)
+        # Floating top bar (Bijoy Bayanno / Kontho style), shown by default.
+        if self.settings.get("topbar", True):
+            self.root.after(100, self._show_topbar)
         # First run: show the settings window so the user sees it works,
         # unless started in the background (autostart).
         if "--background" not in sys.argv:
@@ -180,6 +194,10 @@ class KolomApp:
                 radio=True)
               for mode in MODES],
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "টপ বার দেখাও/লুকাও",
+                lambda icon, item: self.events.put(("topbar_toggle", None)),
+                checked=lambda item: bool(self.settings.get("topbar", True))),
             pystray.MenuItem("লেআউট চার্ট",
                              lambda icon, item: self.events.put(("open", "chart"))),
             pystray.MenuItem("কনভার্টার (ইউনিকোড ↔ বিজয়)",
@@ -226,6 +244,9 @@ class KolomApp:
                 elif kind == "autostart":
                     set_autostart(not autostart_enabled())
                     self._refresh_tray()
+                elif kind == "topbar_toggle":
+                    self._set_topbar_visible(
+                        not self.settings.get("topbar", True))
                 elif kind == "error":
                     from tkinter import messagebox
                     messagebox.showerror(APP_NAME_BN, payload)
@@ -240,6 +261,7 @@ class KolomApp:
         self.settings["mode"] = mode
         save_settings(self.settings)
         self._refresh_tray()
+        self._refresh_topbar()
         if self.settings.get("indicator", True):
             self._show_indicator(mode)
         win = self._windows.get("settings")
@@ -273,6 +295,119 @@ class KolomApp:
         if self._indicator_after:
             self.root.after_cancel(self._indicator_after)
         self._indicator_after = self.root.after(1300, win.withdraw)
+
+    # -- floating top bar ------------------------------------------------------
+    def _set_topbar_visible(self, visible):
+        self.settings["topbar"] = bool(visible)
+        save_settings(self.settings)
+        if visible:
+            self._show_topbar()
+        elif self._topbar is not None and self._topbar.winfo_exists():
+            self._topbar.withdraw()
+        self._refresh_tray()
+        win = self._windows.get("settings")
+        if win is not None and win.winfo_exists() and hasattr(win, "_topbar_var"):
+            win._topbar_var.set(bool(visible))
+
+    def _show_topbar(self):
+        if self._topbar is None or not self._topbar.winfo_exists():
+            self._build_topbar()
+        self._refresh_topbar()
+        self._topbar.deiconify()
+        self._topbar.lift()
+
+    def _build_topbar(self):
+        tk = self.tk
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg="#d0d3e8")  # 1px border via padding below
+        bar = tk.Frame(win, bg="white", padx=6, pady=4)
+        bar.pack(fill="both", expand=True, padx=1, pady=1)
+
+        logo = tk.Label(bar, text="ক", font=("Nirmala UI", 14, "bold"),
+                        fg="white", bg="#3f3ab7", padx=8, pady=1)
+        logo.pack(side="left")
+        name = tk.Label(bar, text="কলম", font=("Nirmala UI", 11, "bold"),
+                        fg="#1e1b4b", bg="white", padx=6)
+        name.pack(side="left")
+
+        self._topbar_buttons = {}
+        for mode in MODES:
+            btn = tk.Button(
+                bar, text=TOPBAR_LABELS[mode],
+                font=("Nirmala UI", 10), relief="flat", bd=0,
+                padx=9, pady=4, takefocus=0, cursor="hand2",
+                command=(lambda m: lambda: self._topbar_choose(m))(mode))
+            btn.pack(side="left", padx=1)
+            self._topbar_buttons[mode] = btn
+
+        for text, action in (("কনভার্টার", "converter"),
+                             ("চার্ট", "chart"),
+                             ("সেটিংস", "settings")):
+            tk.Button(bar, text=text, font=("Nirmala UI", 10),
+                      relief="flat", bd=0, padx=8, pady=4, takefocus=0,
+                      cursor="hand2", bg="white", fg="#3f3ab7",
+                      activebackground="#eef0fa",
+                      command=(lambda a: lambda: self._open_window(a))(action)
+                      ).pack(side="left", padx=1)
+        tk.Button(bar, text="—", font=("Nirmala UI", 11, "bold"),
+                  relief="flat", bd=0, padx=8, pady=4, takefocus=0,
+                  cursor="hand2", bg="white", fg="#555555",
+                  activebackground="#eef0fa",
+                  command=lambda: self._set_topbar_visible(False)
+                  ).pack(side="left", padx=1)
+
+        # Drag by the logo / name / bar background; position is remembered.
+        for widget in (bar, logo, name):
+            widget.bind("<ButtonPress-1>", self._topbar_drag_start)
+            widget.bind("<B1-Motion>", self._topbar_drag_move)
+            widget.bind("<ButtonRelease-1>", self._topbar_drag_end)
+
+        win.update_idletasks()
+        x, y = self.settings.get("topbar_x"), self.settings.get("topbar_y")
+        if not isinstance(x, int) or not isinstance(y, int):
+            x = max(0, (win.winfo_screenwidth() - win.winfo_reqwidth()) // 2)
+            y = 8
+        win.geometry(f"+{x}+{y}")
+        self._topbar = win
+        # Clicking the bar must never steal focus from Word/Chrome.
+        self._make_no_activate(win)
+
+    def _topbar_choose(self, mode):
+        self.controller.set_mode(mode)
+        self._on_mode_changed(mode)
+
+    def _refresh_topbar(self):
+        if self._topbar is None or not self._topbar.winfo_exists():
+            return
+        for mode, btn in self._topbar_buttons.items():
+            if mode == self.controller.mode:
+                color = "#%02x%02x%02x" % MODE_COLORS[mode]
+                btn.configure(bg=color, fg="white",
+                              activebackground=color, activeforeground="white",
+                              font=("Nirmala UI", 10, "bold"))
+            else:
+                btn.configure(bg="#eef0fa", fg="#222222",
+                              activebackground="#e2e5f5",
+                              activeforeground="#222222",
+                              font=("Nirmala UI", 10))
+
+    def _topbar_drag_start(self, event):
+        self._topbar_drag = (event.x_root - self._topbar.winfo_x(),
+                             event.y_root - self._topbar.winfo_y())
+
+    def _topbar_drag_move(self, event):
+        if self._topbar_drag is None:
+            return
+        dx, dy = self._topbar_drag
+        self._topbar.geometry(f"+{event.x_root - dx}+{event.y_root - dy}")
+
+    def _topbar_drag_end(self, event):
+        self._topbar_drag = None
+        self.settings["topbar_x"] = self._topbar.winfo_x()
+        self.settings["topbar_y"] = self._topbar.winfo_y()
+        save_settings(self.settings)
 
     @staticmethod
     def _make_no_activate(win):
@@ -350,6 +485,12 @@ class KolomApp:
         tk.Checkbutton(frame, text="মোড বদলালে স্ক্রিনে ছোট নির্দেশক দেখাও",
                        variable=indicator_var, command=toggle_indicator,
                        font=("Nirmala UI", 10)).pack(anchor="w", pady=(10, 0))
+        topbar_var = tk.BooleanVar(value=self.settings.get("topbar", True))
+        win._topbar_var = topbar_var
+        tk.Checkbutton(frame, text="স্ক্রিনের উপরে টপ বার দেখাও",
+                       variable=topbar_var,
+                       command=lambda: self._set_topbar_visible(topbar_var.get()),
+                       font=("Nirmala UI", 10)).pack(anchor="w")
         autostart_var = tk.BooleanVar(value=autostart_enabled())
 
         def toggle_autostart():

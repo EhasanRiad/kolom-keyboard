@@ -37,8 +37,20 @@ class _Seg:
         self.kind = kind  # cluster | vowel | sign | other
 
 
-def render_bijoy_unicode(tokens):
-    """Render a list of Bijoy keystroke tokens to a Unicode string."""
+DOTTED_CIRCLE = "◌"  # U+25CC provisional base for pending kar/hasant
+
+
+def render_bijoy_unicode(tokens, provisional=True):
+    """Render Bijoy keystroke tokens to a Unicode string.
+
+    Bijoy-style display: a pre-kar (ি/ে/ৈ) typed before its consonant
+    is shown provisionally on a dotted circle ("◌ি") at the cursor --
+    it never jumps in front of / attaches to the previous letter the
+    way a bare combining kar does in plain Unicode.  The placeholder
+    is replaced as soon as the cluster arrives, and with
+    provisional=False (commit / ANSI rendering) it never appears.
+    A pending g with nothing to join shows "◌্" the same way.
+    """
     segs = []               # list[_Seg]
     pending_prekar = None   # kar char waiting for its cluster to finish
     pending_seg = None      # _Seg the prekar belongs to (None = no cluster yet)
@@ -46,8 +58,13 @@ def render_bijoy_unicode(tokens):
 
     def finalize_prekar():
         nonlocal pending_prekar, pending_seg
-        if pending_prekar is not None and pending_seg is not None:
-            pending_seg.text += pending_prekar
+        if pending_prekar is not None:
+            if pending_seg is not None:
+                pending_seg.text += pending_prekar
+            else:
+                # No cluster ever arrived (punctuation, digit, ...):
+                # keep the kar as its own segment -- never drop it.
+                segs.append(_Seg(pending_prekar, "sign"))
         pending_prekar = None
         pending_seg = None
 
@@ -56,17 +73,29 @@ def render_bijoy_unicode(tokens):
             return segs[-1]
         return None
 
+    def flush_pending_g():
+        """A g followed by punctuation/digit stays a visible hasant."""
+        nonlocal pending_g
+        if not pending_g:
+            return
+        pending_g = False
+        seg = last_cluster()
+        if seg is not None and not _ends_with_kar(seg.text):
+            seg.text += "্"
+        else:
+            segs.append(_Seg("্", "other"))
+
     for tok in tokens:
         if tok.isdigit():
             finalize_prekar()
-            pending_g = False
+            flush_pending_g()
             segs.append(_Seg(BENGALI_DIGITS[int(tok)], "other"))
             continue
         entry = BIJOY_KEYS.get(tok)
         if entry is None:
             # punctuation etc. passes through as-is
             finalize_prekar()
-            pending_g = False
+            flush_pending_g()
             segs.append(_Seg(tok, "other"))
             continue
         kind, val = entry
@@ -152,10 +181,22 @@ def render_bijoy_unicode(tokens):
 
     out = "".join(s.text for s in segs)
     if pending_prekar is not None:
-        # provisional display: kar shown after its cluster (or alone)
-        out += pending_prekar
+        if pending_seg is not None:
+            # cluster already on screen: কি / কে (kar sits in place)
+            out += pending_prekar
+        elif provisional:
+            # no cluster yet: ◌ি / ◌ে / ◌ৈ at the cursor, Bijoy-style
+            out += DOTTED_CIRCLE + pending_prekar
+        else:
+            out += pending_prekar
     if pending_g:
-        out += "্"
+        seg = last_cluster()
+        if seg is not None and not _ends_with_kar(seg.text):
+            out += "্"                      # ক্ -- joins what follows
+        elif provisional:
+            out += DOTTED_CIRCLE + "্"      # ◌্ -- nothing to join yet
+        else:
+            out += "্"
     return out
 
 
@@ -508,17 +549,51 @@ def _starts_consonant(s):
 # ---------------------------------------------------------------------------
 # Dispatch + composition buffer
 # ---------------------------------------------------------------------------
-def render(tokens, mode):
+def render(tokens, mode, provisional=True):
     if mode == "bijoy_unicode":
-        return render_bijoy_unicode(tokens)
+        return render_bijoy_unicode(tokens, provisional=provisional)
     if mode == "bijoy_ansi":
         from converter import unicode_to_bijoy
-        return unicode_to_bijoy(render_bijoy_unicode(tokens))
+        # ANSI output must never contain the ◌ placeholder:
+        # render the final (non-provisional) form, e.g. pending ি -> w.
+        return unicode_to_bijoy(
+            render_bijoy_unicode(tokens, provisional=False))
     if mode == "probhat":
         return render_probhat(tokens)
     if mode == "phonetic":
         return render_phonetic(tokens)
     return "".join(tokens)
+
+
+BOUNDARY_TOKENS = (" ", "\n", "\t")
+
+
+def render_session(tokens, mode):
+    """Render a whole session token stream (may contain boundaries).
+
+    The stream is rendered in word chunks split on space/newline/tab
+    so kar/phonetic context never leaks across words.  Only the last
+    (still being typed) chunk gets provisional ◌ display; chunks
+    already committed by a boundary render in final form, so the
+    placeholder can never remain in committed text.
+    """
+    chunks = []          # list of token lists
+    boundaries = []      # boundary char after each chunk except the last
+    current = []
+    for tok in tokens:
+        if tok in BOUNDARY_TOKENS:
+            chunks.append(current)
+            boundaries.append(tok)
+            current = []
+        else:
+            current.append(tok)
+    chunks.append(current)
+    out = []
+    for i, chunk in enumerate(chunks):
+        out.append(render(chunk, mode, provisional=(i == len(chunks) - 1)))
+        if i < len(boundaries):
+            out.append(boundaries[i])
+    return "".join(out)
 
 
 def compute_diff(old, new):
@@ -530,8 +605,24 @@ def compute_diff(old, new):
     return len(old) - prefix, new[prefix:]
 
 
+MAX_HISTORY_TOKENS = 300
+
+
 class CompositionEngine:
-    """Holds the current word's keystroke tokens and emitted text."""
+    """Session token history + emitted text.
+
+    Tokens are kept across spaces/punctuation/enter/tab within the
+    same focus, and Backspace pops the last TOKEN and re-renders --
+    so deletion always follows typed/visual order (Bijoy-style:
+    কি -> ◌ি -> empty, কো -> কে -> ◌ে -> empty), never the app's
+    native codepoint deletion (কি -> ক), and never leaves a
+    half-conjunct behind.  The caller resets the history on mouse
+    click, navigation keys, Ctrl/Alt combos and mode switches.
+
+    History is capped: once it exceeds MAX_HISTORY_TOKENS at a word
+    boundary, tracking is cleared (the document text stays; only
+    Backspace interception stops and the key passes through natively).
+    """
 
     def __init__(self, mode="bijoy_unicode"):
         self.mode = mode
@@ -551,20 +642,25 @@ class CompositionEngine:
         return bool(self.tokens)
 
     def feed(self, token):
-        """Add a token; return (backspaces, insert_text)."""
+        """Add a token (may be a boundary); return (backspaces, insert)."""
         self.tokens.append(token)
-        new = render(self.tokens, self.mode)
+        new = render_session(self.tokens, self.mode)
         diff = compute_diff(self.emitted, new)
         self.emitted = new
+        if (len(self.tokens) > MAX_HISTORY_TOKENS
+                and token in BOUNDARY_TOKENS):
+            # Cap reached at a word boundary: stop tracking here.
+            # The diff above already put the final text on screen.
+            self.reset()
         return diff
 
     def backspace(self):
         """Pop last token; return (backspaces, insert_text) or None
-        if the buffer is empty (caller should let the key through)."""
+        if history is empty (caller should let the key through)."""
         if not self.tokens:
             return None
         self.tokens.pop()
-        new = render(self.tokens, self.mode) if self.tokens else ""
+        new = render_session(self.tokens, self.mode) if self.tokens else ""
         diff = compute_diff(self.emitted, new)
         self.emitted = new
         return diff

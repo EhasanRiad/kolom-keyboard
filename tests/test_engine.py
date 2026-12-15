@@ -109,9 +109,11 @@ class CompositionTest(unittest.TestCase):
 
     def test_prekar_reorder_diff(self):
         eng = CompositionEngine("bijoy_unicode")
-        self.assertEqual(eng.feed("d"), (0, "ি"))
-        # ি shown provisionally, then replaced by কি
-        self.assertEqual(eng.feed("j"), (1, "কি"))
+        # Bijoy-style: ি shown provisionally on a dotted circle at the
+        # cursor (never jumping in front of the previous letter),
+        # then replaced by কি when the consonant arrives.
+        self.assertEqual(eng.feed("d"), (0, "◌ি"))
+        self.assertEqual(eng.feed("j"), (2, "কি"))
         self.assertEqual(eng.emitted, "কি")
 
 
@@ -148,9 +150,17 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(ctl.engine.emitted, "আমার")
         d = ctl.handle_key(0x20)  # space commits, queued after the word
         self.assertTrue(d["suppress"])
-        self.assertEqual(d["jobs"], [("text", " ")])
+        self.assertEqual(d["jobs"], [("sequence", [("text", " ")])])
+        self.assertEqual(ctl.engine.emitted, "আমার ")
+        # history survives the space: backspace deletes space, then র...
+        self.assertTrue(ctl.handle_key(0x08)["suppress"])
+        self.assertEqual(ctl.engine.emitted, "আমার")
+        self.assertTrue(ctl.handle_key(0x08)["suppress"])
+        self.assertEqual(ctl.engine.emitted, "আমা")
+        for _ in range(4):
+            ctl.handle_key(0x08)
         self.assertFalse(ctl.engine.active)
-        # backspace with empty buffer passes through
+        # backspace with empty history passes through
         self.assertFalse(ctl.handle_key(0x08)["suppress"])
 
     def test_ctrl_combo_passes_and_resets(self):
@@ -160,6 +170,164 @@ class ControllerTest(unittest.TestCase):
         self.assertFalse(d["suppress"])
         self.assertFalse(ctl.engine.active)
 
+
+
+class BijoyStyleDisplayTest(unittest.TestCase):
+    """Unicode output, Bijoy-style display: pending ি/ে/ৈ sits on a
+    dotted circle at the cursor instead of jumping before the
+    previous letter; placeholder never survives commit."""
+
+    def test_provisional_prekar(self):
+        self.assertEqual(render_bijoy_unicode(["d"]), "◌ি")
+        self.assertEqual(render_bijoy_unicode(["c"]), "◌ে")
+        self.assertEqual(render_bijoy_unicode(["C"]), "◌ৈ")
+        self.assertEqual(render_bijoy_unicode(["g", "f", "d"]), "আ◌ি")
+        self.assertEqual(render_bijoy_unicode(["g", "f", "d", "m"]), "আমি")
+        self.assertEqual(render_bijoy_unicode(["c", "j"]), "কে")
+
+    def test_provisional_hasant(self):
+        self.assertEqual(render_bijoy_unicode(["g"]), "◌্")
+        self.assertEqual(render_bijoy_unicode(["g", "f", "g"]), "আ◌্")
+        self.assertEqual(render_bijoy_unicode(["j", "f", "g"]), "কা◌্")
+        self.assertEqual(render_bijoy_unicode(["j", "g"]), "ক্")
+
+    def test_commit_removes_placeholder(self):
+        eng = CompositionEngine("bijoy_unicode")
+        eng.feed("d")
+        self.assertEqual(eng.emitted, "◌ি")
+        eng.feed(" ")
+        self.assertEqual(eng.emitted, "ি ")
+        self.assertNotIn("◌", eng.emitted)
+        eng2 = CompositionEngine("bijoy_unicode")
+        for tok in ("g", "f"):
+            eng2.feed(tok)
+        eng2.feed(" ")
+        self.assertEqual(eng2.emitted, "আ ")
+        eng3 = CompositionEngine("bijoy_unicode")
+        eng3.feed("d")
+        eng3.feed("\n")
+        self.assertEqual(eng3.emitted, "ি\n")
+        self.assertNotIn("◌", eng3.emitted)
+
+    def test_prekar_before_punctuation_not_dropped(self):
+        self.assertEqual(render_bijoy_unicode(["d", "."]), "ি.")
+        self.assertEqual(render_bijoy_unicode(["c", ","]), "ে,")
+        self.assertEqual(render_bijoy_unicode(["d", "G"]), "ি।")
+        self.assertEqual(render_bijoy_unicode(["j", "g", "."]), "ক্.")
+
+    def test_ansi_never_leaks_placeholder(self):
+        self.assertEqual(render(["d"], "bijoy_ansi"), "w")
+        self.assertEqual(render(["c"], "bijoy_ansi"), "‡")
+        self.assertEqual(render(["g"], "bijoy_ansi"), "&")
+        self.assertNotIn("◌", render(["g", "f", "d"], "bijoy_ansi"))
+
+
+class BijoyStyleDeletionTest(unittest.TestCase):
+    """Backspace pops tokens and re-renders: deletion follows
+    typed/visual order, across spaces and enter."""
+
+    def _type(self, mode, tokens):
+        eng = CompositionEngine(mode)
+        for tok in tokens:
+            eng.feed(tok)
+        return eng
+
+    def _delete_all(self, eng):
+        seen = [eng.emitted]
+        while eng.backspace() is not None:
+            seen.append(eng.emitted)
+        return seen
+
+    def test_ki_ke_ko(self):
+        self.assertEqual(self._delete_all(self._type("bijoy_unicode", "dj")),
+                         ["কি", "◌ি", ""])
+        self.assertEqual(self._delete_all(self._type("bijoy_unicode", "cj")),
+                         ["কে", "◌ে", ""])
+        self.assertEqual(
+            self._delete_all(self._type("bijoy_unicode", ["c", "j", "f"])),
+            ["কো", "কে", "◌ে", ""])
+
+    def test_kormo_reph_first(self):
+        eng = self._type("bijoy_unicode", ["j", "m", "A"])
+        self.assertEqual(eng.emitted, "কর্ম")
+        eng.backspace()
+        self.assertEqual(eng.emitted, "কম")
+
+    def test_delete_across_space(self):
+        eng = self._type("bijoy_unicode", ["d", "j", " "])
+        self.assertEqual(self._delete_all(eng), ["কি ", "কি", "◌ি", ""])
+
+    def test_delete_across_enter(self):
+        eng = self._type("bijoy_unicode", ["d", "j", "\n", "c", "j"])
+        self.assertEqual(eng.emitted, "কি\nকে")
+        self.assertEqual(self._delete_all(eng),
+                         ["কি\nকে", "কি\n◌ে", "কি\n", "কি", "◌ি", ""])
+
+    def test_probhat_phonetic_after_space(self):
+        eng = self._type("probhat", list("ki "))
+        self.assertEqual(self._delete_all(eng), ["কি ", "কি", "ক", ""])
+        eng = self._type("phonetic", list("ami "))
+        self.assertEqual(self._delete_all(eng),
+                         ["আমি ", "আমি", "আম", "আ", ""])
+
+    def test_punctuation_stays_in_history(self):
+        eng = self._type("phonetic", list("ami."))
+        self.assertEqual(eng.emitted, "আমি।")
+        eng.backspace()
+        self.assertEqual(eng.emitted, "আমি")
+        eng = self._type("bijoy_unicode", ["j", "G"])   # ক + dari
+        self.assertEqual(eng.emitted, "ক।")
+        eng.backspace()
+        self.assertEqual(eng.emitted, "ক")
+
+    def test_history_cap_at_boundary(self):
+        from engine import MAX_HISTORY_TOKENS
+        eng = CompositionEngine("phonetic")
+        for _ in range(MAX_HISTORY_TOKENS + 5):
+            eng.feed("a")
+        self.assertTrue(eng.active)          # mid-word: still tracking
+        eng.feed(" ")                        # boundary past the cap
+        self.assertFalse(eng.active)         # tracking cleared
+        self.assertIsNone(eng.backspace())   # native backspace from here
+
+
+class HistoryResetTest(unittest.TestCase):
+    def test_navigation_and_mouse_reset(self):
+        ctl = KeyboardController("bijoy_unicode")
+        ctl.handle_key(ord("D"))
+        ctl.handle_key(ord("J"))
+        self.assertEqual(ctl.engine.emitted, "কি")
+        d = ctl.handle_key(0x25)             # Left arrow
+        self.assertFalse(d["suppress"])
+        self.assertFalse(ctl.engine.active)
+        self.assertFalse(ctl.handle_key(0x08)["suppress"])
+
+        ctl.handle_key(ord("D"))
+        ctl.handle_key(ord("J"))
+        ctl.reset_buffer()                   # mouse click (win_hook)
+        self.assertFalse(ctl.engine.active)
+        self.assertFalse(ctl.handle_key(0x08)["suppress"])
+
+    def test_mode_switch_resets(self):
+        ctl = KeyboardController("bijoy_unicode")
+        ctl.handle_key(ord("D"))
+        ctl.handle_key(ord("J"))
+        ctl.handle_key(0x7B)                 # F12 -> english
+        self.assertFalse(ctl.engine.active)
+
+    def test_enter_job_is_virtual_key(self):
+        ctl = KeyboardController("bijoy_unicode")
+        ctl.handle_key(ord("D"))             # ◌ি provisional
+        d = ctl.handle_key(0x0D)             # Enter commits final form
+        self.assertTrue(d["suppress"])
+        self.assertEqual(ctl.engine.emitted, "ি\n")
+        self.assertEqual(d["jobs"], [("sequence",
+                                      [("backspace", 2), ("text", "ি"),
+                                       ("key", 0x0D)])])
+        # backspace deletes the enter, back to provisional ি
+        d = ctl.handle_key(0x08)
+        self.assertTrue(d["suppress"])
+        self.assertEqual(ctl.engine.emitted, "◌ি")
 
 
 class BijoyAnsiTest(unittest.TestCase):

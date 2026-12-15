@@ -61,13 +61,13 @@ _MODE_KEYS = {
     ord("5"): "phonetic",
 }
 
-# Tokens after which the word buffer commits (next word starts fresh)
-_COMMIT_AFTER = {
-    "bijoy_unicode": set(".,;:?!()[]{}\"'/G"),
-    "bijoy_ansi": set(".,;:?!()[]{}\"'/G"),
-    "probhat": set(".,;:?!()[]{}\"'/"),
-    "phonetic": set(".?!()[]{}\""),
-}
+# Space/enter/tab are boundary tokens kept in the session history
+# (engine.BOUNDARY_TOKENS): Backspace can delete them and continue
+# into the previous word, deleting in typed/visual (Bijoy) order.
+# Punctuation also stays in history -- nothing resets the buffer
+# except mouse click, navigation/reset keys, Ctrl/Alt combos and
+# mode switches.
+_BOUNDARY_VK = {VK_SPACE: " ", VK_RETURN: "\n", VK_TAB: "\t"}
 
 
 def vk_to_token(vk, shift, caps):
@@ -140,28 +140,40 @@ class KeyboardController:
                 return _pass()
             return {"suppress": True, "jobs": [_diff_job(diff)], "mode": None}
 
-        if vk in (VK_SPACE, VK_RETURN, VK_TAB):
+        if vk in _BOUNDARY_VK:
             if not self.engine.active:
                 return _pass()
-            self.engine.reset()
-            job = ("text", " ") if vk == VK_SPACE else ("key", vk)
-            return {"suppress": True, "jobs": [job], "mode": None}
+            # Feeding the boundary commits the word in final form
+            # (provisional ◌ is rewritten away) and keeps it in
+            # history so Backspace deletes in visual order.
+            diff = self.engine.feed(_BOUNDARY_VK[vk])
+            return {"suppress": True, "jobs": [_diff_job(diff)], "mode": None}
 
         token = vk_to_token(vk, shift, caps)
         if token is None:
             return _pass()
 
         diff = self.engine.feed(token)
-        if token in _COMMIT_AFTER.get(self.mode, ()):
-            self.engine.reset()
         return {"suppress": True, "jobs": [_diff_job(diff)], "mode": None}
 
 
 def _diff_job(diff):
+    """Diff -> job sequence.  Enter/tab in the insert text are sent
+    as virtual keys (not raw \\n/\\t text); each counts as 1 char in
+    the engine's emitted-text tracking."""
     backspaces, insert = diff
     jobs = []
     if backspaces:
         jobs.append(("backspace", backspaces))
-    if insert:
-        jobs.append(("text", insert))
+    text = []
+    for ch in insert:
+        if ch in ("\n", "\t"):
+            if text:
+                jobs.append(("text", "".join(text)))
+                text = []
+            jobs.append(("key", VK_RETURN if ch == "\n" else VK_TAB))
+        else:
+            text.append(ch)
+    if text:
+        jobs.append(("text", "".join(text)))
     return ("sequence", jobs)
