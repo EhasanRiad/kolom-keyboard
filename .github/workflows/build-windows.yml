@@ -101,19 +101,31 @@ jobs:
       # finally block always kills it and cleans the test folder.
       - name: Smoke test real silent install (Setup.exe as helper runs it)
         shell: pwsh
+        timeout-minutes: 5
         run: |
+          # Kill strays from earlier smokes: a running KolomKeyboard.exe
+          # (mutex / locked exe) can make Inno wait forever.
+          Get-Process -Name 'KolomKeyboard' -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 1
           $dir = Join-Path $env:TEMP 'kolom-ci-real-install'
           if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
           $installDir = Join-Path $dir 'KolomTest'
           New-Item -ItemType Directory -Force $installDir | Out-Null
           $ilog = Join-Path $dir 'update-install.log'
+          # Installer built by the Inno step above: kolom.iss writes to
+          # dist-installer\, copied to repo root for the Release upload.
+          if (-not (Test-Path ./KolomKeyboard-Setup.exe)) {
+            Write-Host 'KolomKeyboard-Setup.exe missing at repo root'; exit 1
+          }
           $env:KOLOM_SETUP = (Resolve-Path ./KolomKeyboard-Setup.exe).Path
           $env:KOLOM_ILOG = $ilog
           $cmdJson = python -c "import json, os, updater; print(json.dumps(updater.installer_command(os.environ['KOLOM_SETUP'], os.environ['KOLOM_ILOG'])))"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $cmd = @($cmdJson | ConvertFrom-Json)
           $setupExe = $cmd[0]
-          $setupArgs = @($cmd[1..($cmd.Count - 1)]) + "/DIR=$installDir"
+          # Helper args verbatim, plus /DIR and /TASKS= (no task prompts).
+          $setupArgs = @($cmd[1..($cmd.Count - 1)]) + "/DIR=$installDir" + '/TASKS='
           Write-Host "installer: $setupExe"
           Write-Host "args: $($setupArgs -join ' ')"
           foreach ($a in $setupArgs) {
@@ -121,8 +133,25 @@ jobs:
           }
           $failed = $null
           try {
-            $proc = Start-Process -FilePath $setupExe -ArgumentList $setupArgs -Wait -PassThru
-            if (Test-Path $ilog) { Get-Content $ilog }
+            # NOT Start-Process -Wait: it waits on the whole process
+            # tree, and the silent [Run] entry launches the tray app
+            # (--background, runs forever) -> step hung 10+ min in
+            # run #21. Wait only on the installer process, hard cap.
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $setupExe
+            $psi.UseShellExecute = $false
+            foreach ($a in $setupArgs) { $psi.ArgumentList.Add($a) }
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            if (-not $proc.WaitForExit(120000)) {
+              Write-Host 'silent install TIMED OUT after 120s; killing installer tree'
+              try { $proc.Kill($true) } catch { }
+              Get-Process -Name 'KolomKeyboard','KolomKeyboard-Setup' -ErrorAction SilentlyContinue |
+                Format-Table Id, ProcessName, StartTime | Out-String | Write-Host
+              if (Test-Path $ilog) { Get-Content $ilog -Tail 60 }
+              throw 'silent install timed out after 120s'
+            }
+            Write-Host "installer exit code $($proc.ExitCode)"
+            if (Test-Path $ilog) { Get-Content $ilog -Tail 40 }
             if ($proc.ExitCode -ne 0) { throw "silent install exit $($proc.ExitCode)" }
             $installedExe = Join-Path $installDir 'KolomKeyboard.exe'
             if (-not (Test-Path $installedExe)) { throw "installed exe missing: $installedExe" }
