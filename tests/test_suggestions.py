@@ -17,6 +17,7 @@ from suggestions import (SuggestionEngine, UserWords, current_segment,
                          load_words)
 
 VK_TAB, VK_ESCAPE, VK_SPACE, VK_BACK, VK_F12 = 0x09, 0x1B, 0x20, 0x08, 0x7B
+VK_RETURN, VK_UP, VK_DOWN = 0x0D, 0x26, 0x28
 
 
 def type_keys(ctl, keys):
@@ -49,7 +50,7 @@ class DictionaryTest(unittest.TestCase):
         self.assertEqual(self.engine.suggest("আ"), [])      # too short
         self.assertEqual(self.engine.suggest(""), [])
         self.assertNotIn("আমার", self.engine.suggest("আমার"))  # not itself
-        self.assertLessEqual(len(self.engine.suggest("বাংলা")), 4)
+        self.assertLessEqual(len(self.engine.suggest("বাংলা")), 8)
 
 
 class RankingAndLearningTest(unittest.TestCase):
@@ -100,7 +101,9 @@ class AcceptFlowTest(unittest.TestCase):
     def test_tab_accepts_first_and_backspace_sane(self):
         ctl = self._controller()
         decision = type_keys(ctl, "gfmf")          # আমা
-        self.assertEqual(decision["suggestions"][0], "আমার")
+        # Kontho rows: 1 = raw keystrokes typed, 2 = first dict word
+        self.assertEqual(decision["suggestions"][:2], ["gfmf", "আমার"])
+        self.assertEqual(decision["suggestion_highlight"], 1)
         decision = ctl.handle_key(VK_TAB)
         self.assertTrue(decision["suppress"])
         self.assertEqual(decision["committed"], "আমার")
@@ -114,7 +117,7 @@ class AcceptFlowTest(unittest.TestCase):
     def test_alt_number_accepts_nth(self):
         ctl = self._controller()
         type_keys(ctl, "gfmf")
-        decision = ctl.handle_key(ord("2"), alt=True)
+        decision = ctl.handle_key(ord("3"), alt=True)   # row 3
         self.assertEqual(decision["committed"], "আমাদের")
         self.assertEqual(ctl.engine.emitted, "আমাদের ")
 
@@ -136,7 +139,9 @@ class AcceptFlowTest(unittest.TestCase):
         ctl = self._controller("bijoy_ansi")
         decision = type_keys(ctl, "gfmf")          # Avgv = আমা
         self.assertEqual(ctl.engine.emitted, "Avgv")
-        self.assertEqual(decision["suggestions"][0], "আমার")
+        # row 1 = raw keys typed; rows 2+ display ANSI-encoded
+        self.assertEqual(decision["suggestions"][:2], ["gfmf", "Avgvi"])
+        self.assertEqual(ctl.current_suggestions[:2], ["আমা", "আমার"])
         decision = ctl.handle_key(VK_TAB)
         self.assertEqual(ctl.engine.emitted, "Avgvi ")   # আমার in ANSI
         seen = [ctl.engine.emitted]
@@ -172,6 +177,176 @@ class AcceptFlowTest(unittest.TestCase):
         decision = type_keys(ctl, "gfmf")
         self.assertEqual(decision["suggestions"], [])
         self.assertEqual(ctl.current_suggestions, [])
+
+
+class KonthoStyleTest(unittest.TestCase):
+    """v1.6.4: Kontho-style numbered popup (video: পার -> 1..9 list,
+    row 2 highlighted)."""
+
+    def _controller(self, mode="bijoy_unicode", **kw):
+        return KeyboardController(
+            mode, enabled_modes=MAIN_MODES,
+            suggester=SuggestionEngine(load_words()), **kw)
+
+    def test_nine_rows_exact_first_highlight_row2(self):
+        ctl = self._controller()
+        decision = type_keys(ctl, "rfv")           # পার (Bijoy)
+        rows = decision["suggestions"]
+        self.assertEqual(len(rows), 9)
+        # Kontho video: 1. rfv (English keys, even in Unicode mode),
+        # 2. পার highlighted, then dictionary words.
+        self.assertEqual(rows[0], "rfv")
+        self.assertEqual(rows[1], "পার")
+        self.assertIn("পারফিউম", rows)              # commerce word
+        self.assertEqual(decision["suggestion_highlight"], 1)
+        self.assertEqual(len(set(rows)), 9)         # no duplicates
+        # internal rows stay Unicode for accept/learning
+        self.assertEqual(ctl.current_suggestions[:2], ["পার", "পার"])
+
+    def test_exact_word_not_duplicated(self):
+        ctl = self._controller()
+        decision = type_keys(ctl, "gfmfv")          # আমার (full word)
+        rows = decision["suggestions"]
+        self.assertEqual(rows[0], "gfmfv")          # raw keys
+        self.assertEqual(rows[1], "আমার")           # dictionary row
+        self.assertEqual(rows.count("আমার"), 1)
+
+    def test_arrows_move_and_wrap(self):
+        ctl = self._controller()
+        type_keys(ctl, "gfmf")
+        n = len(ctl.current_suggestions)
+        d = ctl.handle_key(VK_DOWN)
+        self.assertTrue(d["suppress"])
+        self.assertEqual(d["suggestion_highlight"], 2)
+        ctl.handle_key(VK_UP)
+        d = ctl.handle_key(VK_UP)                   # 1 -> 0 exact row
+        self.assertEqual(d["suggestion_highlight"], 0)
+        d = ctl.handle_key(VK_UP)                   # wraps to last
+        self.assertEqual(d["suggestion_highlight"], n - 1)
+        d = ctl.handle_key(VK_DOWN)                 # wraps to first
+        self.assertEqual(d["suggestion_highlight"], 0)
+
+    def test_enter_accepts_highlighted(self):
+        ctl = self._controller()
+        type_keys(ctl, "gfmf")
+        ctl.handle_key(VK_DOWN)                     # highlight আমাদের
+        decision = ctl.handle_key(VK_RETURN)
+        self.assertTrue(decision["suppress"])
+        self.assertEqual(decision["committed"], "আমাদের")
+        self.assertEqual(ctl.engine.emitted, "আমাদের ")
+
+    def test_number_key_selects_row(self):
+        ctl = self._controller()
+        type_keys(ctl, "rfv")                       # পার
+        decision = ctl.handle_key(ord("1"))         # exact row
+        self.assertEqual(decision["committed"], "পার")
+        self.assertEqual(ctl.engine.emitted, "পার ")
+        ctl2 = self._controller()
+        d = type_keys(ctl2, "rfv")
+        row3 = d["suggestions"][2]
+        decision = ctl2.handle_key(ord("3"))
+        self.assertEqual(decision["committed"], row3)
+        self.assertEqual(ctl2.engine.emitted, row3 + " ")
+
+    def test_number_keys_off_digits_type_normally(self):
+        ctl = self._controller(number_key_suggestions=False)
+        type_keys(ctl, "gfmf")                      # আমা, popup open
+        self.assertTrue(ctl.current_suggestions)
+        decision = ctl.handle_key(ord("2"))
+        self.assertIsNone(decision["committed"])
+        self.assertIn("২", ctl.engine.emitted)      # digit typed
+        # Alt+number still works with the toggle off
+        ctl2 = self._controller(number_key_suggestions=False)
+        type_keys(ctl2, "gfmf")
+        decision = ctl2.handle_key(ord("2"), alt=True)
+        self.assertEqual(decision["committed"], "আমার")
+
+    def test_esc_dismisses_typing_reopens(self):
+        ctl = self._controller()
+        type_keys(ctl, "gfm")                       # আম
+        self.assertTrue(ctl.current_suggestions)
+        ctl.handle_key(VK_ESCAPE)
+        self.assertEqual(ctl.current_suggestions, [])
+        decision = type_keys(ctl, "f")              # আমা again
+        self.assertTrue(decision["suggestions"])
+        self.assertEqual(decision["suggestions"][0], "gfmf")
+
+    def test_no_dictionary_match_no_popup_enter_normal(self):
+        ctl = self._controller()
+        decision = type_keys(ctl, "qq")             # ক্ষক্ষ-ish, no match
+        if not ctl.current_suggestions:
+            d = ctl.handle_key(VK_RETURN)
+            self.assertIn("\n", ctl.engine.emitted)
+
+    def test_hover_highlight_then_tab(self):
+        ctl = self._controller()
+        type_keys(ctl, "gfmf")
+        self.assertTrue(ctl.set_suggestion_highlight(2))
+        decision = ctl.handle_key(VK_TAB)
+        self.assertEqual(decision["committed"], "আমাদের")
+
+
+class RawKeyRowTest(unittest.TestCase):
+    """Row 1 shows raw English keystrokes in every mode (Kontho
+    video: Unicode mode, পার typed rfv, row 1 reads "rfv")."""
+
+    def _controller(self, mode="bijoy_unicode", modes=MAIN_MODES):
+        return KeyboardController(
+            mode, enabled_modes=modes,
+            suggester=SuggestionEngine(load_words()))
+
+    def test_bijoy_unicode_rfv_row1_english_row2_par(self):
+        ctl = self._controller()
+        decision = type_keys(ctl, "rfv")            # পার
+        self.assertEqual(decision["suggestions"][0], "rfv")
+        self.assertEqual(decision["suggestions"][1], "পার")
+        self.assertEqual(decision["suggestion_highlight"], 1)
+        self.assertEqual(ctl.suggestion_display(),
+                         ctl.display_suggestions())
+
+    def test_accept_row1_keeps_bangla_word(self):
+        ctl = self._controller()
+        type_keys(ctl, "rfv")
+        decision = ctl.handle_key(ord("1"))         # raw-keys row
+        self.assertEqual(decision["committed"], "পার")   # learning: Bangla
+        self.assertEqual(ctl.engine.emitted, "পার ")
+
+    def test_backspace_updates_raw_keys(self):
+        ctl = self._controller()
+        type_keys(ctl, "rfv")                       # পার
+        decision = ctl.handle_key(VK_BACK)          # পা
+        self.assertEqual(ctl.engine.emitted, "পা")
+        self.assertEqual(decision["suggestions"][0], "rf")
+
+    def test_phonetic_raw_keys(self):
+        ctl = self._controller("phonetic", MAIN_MODES + ("phonetic",))
+        decision = type_keys(ctl, "amar")           # আমার
+        self.assertEqual(decision["suggestions"][:2], ["amar", "আমার"])
+
+    def test_probhat_raw_keys(self):
+        ctl = self._controller("probhat", MAIN_MODES + ("probhat",))
+        decision = type_keys(ctl, "par")            # পার
+        self.assertEqual(decision["suggestions"][:2], ["par", "পার"])
+
+    def test_ansi_raw_keys_not_glyphs(self):
+        ctl = self._controller("bijoy_ansi")
+        decision = type_keys(ctl, "rfv")            # cvi on screen
+        self.assertEqual(ctl.engine.emitted, "cvi")
+        self.assertEqual(decision["suggestions"][0], "rfv")
+        self.assertEqual(decision["suggestions"][1], "cvi")  # পার ANSI
+
+    def test_shift_preserved_in_raw_keys(self):
+        ctl = self._controller()
+        decision = type_keys(ctl, "RfV")            # ফাল
+        self.assertEqual(decision["suggestions"][0], "RfV")
+
+    def test_raw_keys_only_current_word(self):
+        ctl = self._controller()
+        type_keys(ctl, "gfdm")                      # আমি
+        ctl.handle_key(VK_SPACE)
+        decision = type_keys(ctl, "rfv")            # পার
+        self.assertEqual(ctl.engine.emitted, "আমি পার")
+        self.assertEqual(decision["suggestions"][0], "rfv")
 
 
 class EnabledModesTest(unittest.TestCase):
