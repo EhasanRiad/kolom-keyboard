@@ -17,10 +17,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Run engine tests
-        run: python -m unittest discover -s tests -v
       - name: Install dependencies + PyInstaller
         run: pip install pyinstaller -r requirements.txt
+      - name: Run engine tests
+        run: python -m unittest discover -s tests -v
       - name: Build KolomKeyboard.exe (onefile, windowed)
         run: >
           pyinstaller --onefile --windowed --name KolomKeyboard
@@ -29,7 +29,32 @@ jobs:
           --collect-data sherpa_onnx --hidden-import sherpa_onnx
           --collect-all sounddevice --collect-binaries sounddevice
           --collect-data sounddevice --hidden-import sounddevice
+          --collect-data certifi --hidden-import certifi
           --hidden-import numpy main.py
+      # Smoke tests on the built exe + live network + real voice model.
+      # A failure here blocks the installer/release, not the user.
+      - name: Smoke test built exe (--self-test)
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath dist/KolomKeyboard.exe -ArgumentList '--self-test' -Wait -PassThru
+          $report = Join-Path $env:TEMP 'kolom-selftest.txt'
+          if (Test-Path $report) { Get-Content $report }
+          if ($proc.ExitCode -ne 0) { Write-Host "self-test exit $($proc.ExitCode)"; exit 1 }
+      - name: Smoke test live updater fetch
+        shell: pwsh
+        run: |
+          python -c "import updater; info = updater.fetch_latest('EhasanRiad/kolom-keyboard'); print(info); assert info['version'] and info['url'].startswith('https://github.com/') and info['url'].endswith('KolomKeyboard-Setup.exe')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Cache voice model
+        uses: actions/cache@v4
+        with:
+          path: ci-model-cache
+          key: kolom-voice-model-1bc89d81ee33ba7ddef8454736aeeb55e3cc1593274272485c6da342202b4b18
+      - name: Smoke test voice recognizer (real model)
+        shell: pwsh
+        run: |
+          python tools/ci_voice_smoke.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build KolomKeyboard-Setup.exe installer (Inno Setup)
         shell: pwsh
         run: |
@@ -64,7 +89,21 @@ jobs:
 
           **ডাউনলোড:** নিচের ``KolomKeyboard-Setup.exe`` ইনস্টল করুন।
 
-          নতুন v1.6.2:
+          নতুন v1.6.3:
+          - **আপডেট চেক ফিক্স:** অ্যাপের ভেতর থেকে আপডেট চেক ব্যর্থ হওয়ার
+            সমস্যা ঠিক করা হয়েছে — এখন certifi CA বান্ডল দিয়ে নিরাপদ
+            সংযোগ, ৩ বার retry, GitHub API না পেলে বিকল্প রিলিজ ফিড
+            থেকে চেক। তবু ব্যর্থ হলে popup-এ আসল কারণ (rate limit /
+            SSL / timeout / DNS) ও update.log-এর পথ দেখাবে।
+          - **ভয়েস লং-সেশন ফিক্স:** কিছুক্ষণ চলার পর ভয়েস থেমে
+            যাওয়ার সমস্যা ঠিক করা হয়েছে — প্রতিটি বাক্যের পর নতুন
+            stream, অডিও queue সীমিত, নীরবতায় অটো-স্টপ এখন
+            ২ মিনিটে ও বন্ধ হলে নোটিশ দেখাবে।
+          - **বিল্ড যাচাই:** প্রতিটি রিলিজের আগে CI-তে তৈরি exe-র
+            self-test, live আপডেট চেক ও আসল ভয়েস মডেল দিয়ে
+            recognizer টেস্ট পাস করতে হয়।
+          - v1.6.2 ভয়েস ফিক্সসহ আগের সব ফিচার আগের মতোই আছে।
+          আগের v1.6.2:
           - **ভয়েস স্টার্টআপ ফিক্স:** মাইক থেকে প্রথম audio chunk এলেই
             ভয়েস বন্ধ হয়ে যাওয়ার বাগ ঠিক করা হয়েছে। মডেল লোড ও
             মাইক্রোফোনের format/device fallback যোগ হয়েছে; সেটিংসে

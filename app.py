@@ -134,6 +134,34 @@ def settings_path():
     return os.path.join(folder, "settings.json")
 
 
+def log_app_error(label, exc):
+    """Append traceback to kolom-error.log; return its path ('' if
+    logging itself failed).  User-facing failures must never be a
+    bare generic popup with the real reason swallowed."""
+    import datetime
+    import traceback
+    try:
+        log_path = os.path.join(os.path.dirname(settings_path()),
+                                "kolom-error.log")
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} {label}: "
+                     f"{type(exc).__name__}: {exc}\n")
+            fh.write("".join(traceback.format_exception(
+                type(exc), exc, exc.__traceback__)))
+        return log_path
+    except Exception:
+        return ""
+
+
+def detailed_error(summary, exc, log_path=""):
+    text = f"{summary}\n\nকারণ: {type(exc).__name__}: {exc}"
+    if log_path:
+        text += (f"\n\nবিস্তারিত লগ: {log_path}\n"
+                 "সমস্যা থাকলে এই লগ ফাইলটি ডেভেলপারকে পাঠান।")
+    return text
+
+
 def load_settings():
     defaults = {"mode": "bijoy_unicode", "indicator": True,
                 "topbar": True, "topbar_x": None, "topbar_y": None,
@@ -145,8 +173,10 @@ def load_settings():
         with open(settings_path(), encoding="utf-8") as fh:
             data = json.load(fh)
         defaults.update({k: v for k, v in data.items() if k in defaults})
-    except Exception:
+    except FileNotFoundError:
         pass
+    except Exception as exc:
+        log_app_error("settings load failed (defaults used)", exc)
     if defaults["mode"] not in MODES:
         defaults["mode"] = "bijoy_unicode"
     return defaults
@@ -156,8 +186,8 @@ def save_settings(settings):
     try:
         with open(settings_path(), "w", encoding="utf-8") as fh:
             json.dump(settings, fh, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    except Exception as exc:
+        log_app_error("settings save failed", exc)
 
 
 def autostart_enabled():
@@ -190,7 +220,8 @@ def set_autostart(enabled):
                 except FileNotFoundError:
                     pass
         return True
-    except Exception:
+    except Exception as exc:
+        log_app_error("set_autostart failed", exc)
         return False
 
 
@@ -277,6 +308,7 @@ class KolomApp:
             on_partial=lambda text: self.events.put(("voice_partial", text)),
             on_final=lambda text: self.events.put(("voice_final", text)),
             on_error=lambda msg: self.events.put(("voice_error", msg)),
+            on_notice=lambda msg: self.events.put(("voice_notice", msg)),
             on_stopped=lambda reason: self.events.put(
                 ("voice_stopped", reason)))
         self.tray = None
@@ -540,12 +572,17 @@ class KolomApp:
         )
 
     def _run_tray(self):
-        import pystray
-        self.tray = pystray.Icon(
-            "kolom-keyboard", tray_image(self.controller.mode),
-            f"{APP_NAME_BN} — {MODE_LABELS_BN[self.controller.mode]}",
-            self._build_tray_menu())
-        self.tray.run()
+        try:
+            import pystray
+            self.tray = pystray.Icon(
+                "kolom-keyboard", tray_image(self.controller.mode),
+                f"{APP_NAME_BN} — {MODE_LABELS_BN[self.controller.mode]}",
+                self._build_tray_menu())
+            self.tray.run()
+        except Exception as exc:
+            log_path = log_app_error("tray icon crashed", exc)
+            self.events.put(("error", detailed_error(
+                "সিস্টেম ট্রে আইকন চালু হয়নি।", exc, log_path)))
 
     def _refresh_tray(self):
         if self.tray:
@@ -591,6 +628,12 @@ class KolomApp:
                 elif kind == "voice_final":
                     self._voice_insert(payload)
                 elif kind == "voice_error":
+                    # Close the pill first so a mid-recording failure
+                    # never leaves a frozen pill behind the popup.
+                    self._voice_stopped("error")
+                    self._voice_notice(payload)
+                elif kind == "voice_notice":
+                    self._voice_stopped("silence")
                     self._voice_notice(payload)
                 elif kind == "voice_stopped":
                     self._voice_stopped(payload)
@@ -672,10 +715,12 @@ class KolomApp:
             except updater.UpdateError as exc:
                 if manual:
                     self.events.put(("update_error", str(exc)))
-            except Exception:
+            except Exception as exc:
+                log_path = updater.log_update_error(
+                    "update check crashed", exc)
                 if manual:
-                    self.events.put(("update_error",
-                                     "আপডেট চেক করা যায়নি।"))
+                    self.events.put(("update_error", detailed_error(
+                        "আপডেট চেক করা যায়নি।", exc, log_path)))
             finally:
                 self._update_busy = False
 
@@ -735,9 +780,12 @@ class KolomApp:
             except updater.UpdateError as exc:
                 self.events.put(("update_progress", -1))
                 self.events.put(("update_error", str(exc)))
-            except Exception:
+            except Exception as exc:
+                log_path = updater.log_update_error(
+                    "update download crashed", exc)
                 self.events.put(("update_progress", -1))
-                self.events.put(("update_error", "আপডেট ব্যর্থ হয়েছে।"))
+                self.events.put(("update_error", detailed_error(
+                    "আপডেট ব্যর্থ হয়েছে।", exc, log_path)))
 
         threading.Thread(target=work, daemon=True,
                          name="kolom-download").start()
@@ -761,10 +809,11 @@ class KolomApp:
             # Spawns the detached helper only; the installer itself runs
             # after this process is fully gone (see updater.py).
             updater.launch_installer(path)
-        except Exception:
-            updater.log_update("helper spawn failed; staying on "
-                               f"v{APP_VERSION}")
-            self._update_message("ইনস্টলার চালু করা যায়নি।", error=True)
+        except Exception as exc:
+            log_path = updater.log_update_error(
+                f"helper spawn failed; staying on v{APP_VERSION}", exc)
+            self._update_message(detailed_error(
+                "ইনস্টলার চালু করা যায়নি।", exc, log_path), error=True)
             return False
         # Hard-exit promptly: a normal Tk quit can leave the PyInstaller
         # onefile parent/child alive and KolomKeyboard.exe locked, which
@@ -1901,6 +1950,9 @@ def _single_instance(timeout=15.0):
 
 
 def main():
+    if "--self-test" in sys.argv:
+        from selftest import run_self_test
+        return run_self_test()[0]
     if sys.platform != "win32":
         print("Kolom Keyboard is a Windows app. "
               "Run the tests (python -m unittest) to check the engine.")
@@ -1920,23 +1972,15 @@ def main():
         return 0
     try:
         KolomApp().run()
-    except Exception:
-        # Never die silently: log it and tell the user where the log is.
-        import traceback
-        log_path = os.path.join(os.path.dirname(settings_path()),
-                                "kolom-error.log")
-        try:
-            with open(log_path, "a", encoding="utf-8") as fh:
-                fh.write(traceback.format_exc() + "\n")
-        except Exception:
-            pass
+    except Exception as exc:
+        # Never die silently: log it and tell the user the real reason.
+        log_path = log_app_error("app startup crashed", exc)
         try:
             import ctypes
             ctypes.WinDLL("user32").MessageBoxW(
                 None,
-                "কলম Keyboard চালু হতে পারেনি।\n"
-                f"এরর লগ: {log_path}\n"
-                "এই ফাইলটা ডেভেলপারকে পাঠান।",
+                detailed_error("কলম Keyboard চালু হতে পারেনি।",
+                               exc, log_path),
                 APP_NAME_BN, 0x10)
         except Exception:
             pass

@@ -20,7 +20,13 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
+import traceback
+import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
+
+import netutil
 
 ASSET_NAME = "KolomKeyboard-Setup.exe"
 ALLOWED_DOWNLOAD_HOST = "https://github.com/"
@@ -62,6 +68,21 @@ def log_update(message, base_dir=None):
             fh.write(f"{stamp} {message}\n")
     except Exception:
         pass
+
+
+def log_update_error(label, exc, base_dir=None):
+    """Log full traceback of an update failure; return log path."""
+    try:
+        folder = base_dir or app_data_dir()
+        os.makedirs(folder, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(update_log_path(folder), "a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} {label}: {netutil.short_exception(exc)}\n")
+            fh.write("".join(traceback.format_exception(
+                type(exc), exc, exc.__traceback__)))
+        return update_log_path(folder)
+    except Exception:
+        return ""
 
 
 def installed_app_exe():
@@ -108,21 +129,108 @@ def pick_release(data):
     }
 
 
-def fetch_latest(repo, timeout=10):
+def parse_releases_atom(xml_text, repo):
+    """Latest tag from https://github.com/{repo}/releases.atom.
+
+    Fallback when api.github.com is unreachable / rate-limited: the
+    atom feed needs no API quota.  Asset URL follows GitHub's stable
+    release-download pattern; sha256 is unknown on this path, so the
+    download is verified by minimum size only.
+    """
+    root = ET.fromstring(xml_text)
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    for entry in root.findall("a:entry", ns):
+        for link in entry.findall("a:link", ns):
+            href = link.get("href") or ""
+            match = re.search(r"/releases/tag/([^/?#]+)", href)
+            if match:
+                tag = match.group(1)
+                title = entry.findtext("a:title", default="", namespaces=ns)
+                return {
+                    "version": tag.lstrip("vV"),
+                    "tag": tag,
+                    "url": (f"https://github.com/{repo}/releases/download/"
+                            f"{tag}/{ASSET_NAME}"),
+                    "size": 0,
+                    "sha256": "",
+                    "notes": (title or "").strip(),
+                    "page": href,
+                    "source": "atom",
+                }
+    raise UpdateError("রিলিজ ফিডে কোনো সংস্করণ পাওয়া যায়নি।")
+
+
+def _fetch_once(url, headers, timeout, opener):
+    req = urllib.request.Request(url, headers=headers)
+    open_fn = opener or netutil.open_url
+    with open_fn(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def fetch_latest(repo, timeout=10, opener=None, sleep=None, retries=3,
+                 base_dir=None):
+    """Latest release info: GitHub API (retried), then atom fallback.
+
+    Every failure is logged with its traceback to update.log and the
+    raised UpdateError carries the classified Bengali reason (rate
+    limit / SSL / timeout / DNS / HTTP code) -- never a bare generic
+    sentence again.
+    """
     if not repo_configured(repo):
         raise UpdateError("আপডেটের রিপোজিটরি সেট করা নেই "
                           "(version.py-তে GITHUB_REPO দিন)।")
-    req = urllib.request.Request(
-        f"https://api.github.com/repos/{repo}/releases/latest",
-        headers={"User-Agent": "KolomKeyboard-Updater",
-                 "Accept": "application/vnd.github+json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return pick_release(json.loads(resp.read().decode("utf-8")))
-    except UpdateError:
-        raise
-    except Exception:
-        raise UpdateError("ইন্টারনেটে আপডেট চেক করা যায়নি।")
+    sleep = sleep or time.sleep
+    api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    api_headers = {"User-Agent": "KolomKeyboard-Updater",
+                   "Accept": "application/vnd.github+json"}
+    last_exc = None
+    for attempt in range(1, retries + 1):
+        try:
+            raw = _fetch_once(api_url, api_headers, timeout, opener)
+            info = pick_release(json.loads(raw.decode("utf-8")))
+            info["source"] = "api"
+            log_update(f"fetch_latest ok via API: v{info['version']} "
+                       f"(attempt {attempt})", base_dir=base_dir)
+            return info
+        except UpdateError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            log_update_error(
+                f"fetch_latest API attempt {attempt}/{retries} failed",
+                exc, base_dir=base_dir)
+            # Rate-limit / not-found will not heal in 1s; go to fallback.
+            if isinstance(exc, urllib.error.HTTPError) \
+                    and exc.code in (403, 404):
+                break
+            if attempt < retries:
+                sleep(0.5 * (2 ** (attempt - 1)))
+    # Fallback: releases.atom (no API quota needed).
+    atom_url = f"https://github.com/{repo}/releases.atom"
+    atom_exc = None
+    for attempt in range(1, 3):
+        try:
+            raw = _fetch_once(atom_url,
+                              {"User-Agent": "KolomKeyboard-Updater"},
+                              timeout, opener)
+            info = parse_releases_atom(raw.decode("utf-8", "replace"), repo)
+            log_update(f"fetch_latest ok via atom fallback: "
+                       f"v{info['version']}", base_dir=base_dir)
+            return info
+        except Exception as exc:
+            atom_exc = exc
+            log_update_error(
+                f"fetch_latest atom attempt {attempt}/2 failed",
+                exc, base_dir=base_dir)
+            if attempt < 2:
+                sleep(0.5)
+    log_path = update_log_path(base_dir)
+    raise UpdateError(
+        "আপডেট চেক করা যায়নি।\n\n"
+        f"GitHub API: {netutil.classify_error(last_exc)}\n"
+        f"বিকল্প ফিড: {netutil.classify_error(atom_exc)}\n\n"
+        f"বিস্তারিত লগ: {log_path}\n"
+        "সমস্যা থাকলে এই update.log ফাইলটি ডেভেলপারকে পাঠান।")
 
 
 def sha256_of(path):
@@ -133,7 +241,7 @@ def sha256_of(path):
     return digest.hexdigest()
 
 
-def download(info, progress=None, timeout=30):
+def download(info, progress=None, timeout=60, opener=None, base_dir=None):
     """Download the installer to %TEMP%; returns its path."""
     url = info["url"]
     if not url.startswith(ALLOWED_DOWNLOAD_HOST):
@@ -142,10 +250,12 @@ def download(info, progress=None, timeout=30):
     dest = os.path.join(folder, ASSET_NAME)
     req = urllib.request.Request(
         url, headers={"User-Agent": "KolomKeyboard-Updater"})
+    open_fn = opener or netutil.open_url
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp, \
+        with open_fn(req, timeout=timeout) as resp, \
                 open(dest, "wb") as out:
-            total = int(resp.headers.get("Content-Length") or info["size"] or 0)
+            total = int(resp.headers.get("Content-Length")
+                        or info.get("size") or 0)
             done = 0
             while True:
                 block = resp.read(1 << 16)
@@ -155,16 +265,26 @@ def download(info, progress=None, timeout=30):
                 done += len(block)
                 if progress and total:
                     progress(min(100, int(done * 100 / total)))
-    except Exception:
-        raise UpdateError("আপডেট ডাউনলোড করা যায়নি।")
+    except Exception as exc:
+        log_path = log_update_error("installer download failed", exc,
+                                    base_dir=base_dir)
+        raise UpdateError(
+            "আপডেট ডাউনলোড করা যায়নি।\n\n"
+            f"{netutil.classify_error(exc)}\n\n"
+            f"বিস্তারিত লগ: {log_path}") from exc
     if os.path.getsize(dest) < MIN_INSTALLER_BYTES:
-        raise UpdateError("ডাউনলোড করা ফাইলটি ঠিক নেই।")
+        log_update(f"download too small: {os.path.getsize(dest)} bytes "
+                   f"from {url}", base_dir=base_dir)
+        raise UpdateError(
+            "ডাউনলোড করা ফাইলটি ঠিক নেই "
+            f"({os.path.getsize(dest)} byte)। আবার চেষ্টা করুন।")
     if info.get("sha256") and sha256_of(dest) != info["sha256"]:
         os.remove(dest)
         raise UpdateError("ফাইল যাচাই মেলেনি (checksum), আপডেট বাতিল।")
     log_update(f"download done: {dest} ({os.path.getsize(dest)} bytes, "
                "checksum verified)" if info.get("sha256") else
-               f"download done: {dest} ({os.path.getsize(dest)} bytes)")
+               f"download done: {dest} ({os.path.getsize(dest)} bytes, "
+               "size check only)", base_dir=base_dir)
     return dest
 
 

@@ -5,11 +5,15 @@ import os
 import sys
 import tarfile
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # CI runs tests before deps in some setups
+    np = None
 
 import voice
 from controller import KeyboardController, VK_ESCAPE
@@ -332,6 +336,7 @@ class RecognizerRobustnessTests(unittest.TestCase):
         self.assertNotIn("provider", calls[1])
 
 
+@unittest.skipUnless(np is not None, 'numpy not installed')
 class MicrophoneFallbackTests(unittest.TestCase):
     def test_resample_and_downmix_math(self):
         stereo = np.column_stack([
@@ -431,6 +436,7 @@ class VoiceSelfTestTests(unittest.TestCase):
                 self.assertIn("bad onnx graph", fh.read())
 
 
+@unittest.skipUnless(np is not None, 'numpy not installed')
 class DictateRegressionTests(unittest.TestCase):
     def test_numpy_chunk_does_not_compare_to_tick_string(self):
         finals = []
@@ -486,6 +492,196 @@ class DictateRegressionTests(unittest.TestCase):
                     "sounddevice": fake_sd}):
                 self.assertEqual(engine._dictate(folder), "user")
         self.assertEqual(finals, ["আমার"])
+
+
+
+@unittest.skipUnless(np is not None, 'numpy not installed')
+class LongSessionVoiceTests(unittest.TestCase):
+    """'Works a while, then stops' regressions (v1.6.3)."""
+
+    def _run_engine(self, engine, recognizer, chunks, stop=True):
+        class FakeMic:
+            def __init__(self, **kwargs):
+                self.callback = kwargs["callback"]
+            def start(self):
+                for chunk in chunks:
+                    self.callback(chunk, len(chunk), None, None)
+                if stop:
+                    engine._stop_reason = "user"
+                    engine._chunks.put(None)
+            def stop(self):
+                pass
+            def close(self):
+                pass
+
+        class FakeRecognizerFactory:
+            @staticmethod
+            def from_transducer(**kwargs):
+                return recognizer
+
+        fake_sherpa = types.SimpleNamespace(
+            OnlineRecognizer=FakeRecognizerFactory, __version__="fake")
+        fake_sd = types.SimpleNamespace(
+            default=types.SimpleNamespace(device=(0, 0)),
+            query_devices=lambda: [{
+                "name": "Mic", "max_input_channels": 1,
+                "default_samplerate": 16000}],
+            InputStream=FakeMic, __version__="fake")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = _write_model_files(os.path.join(tmp, "model"))
+            with mock.patch.dict(sys.modules, {
+                    "sherpa_onnx": fake_sherpa,
+                    "sounddevice": fake_sd}):
+                engine._run(folder)
+
+    def _silence_recognizer(self, sleep=0.07):
+        class FakeStream:
+            def accept_waveform(self, rate, samples):
+                time.sleep(sleep)
+        class FakeRecognizer:
+            def create_stream(self):
+                return FakeStream()
+            def is_ready(self, stream):
+                return False
+            def decode_stream(self, stream):
+                pass
+            def get_result(self, stream):
+                return ""
+            def is_endpoint(self, stream):
+                return False
+            def reset(self, stream):
+                pass
+        return FakeRecognizer()
+
+    def test_auto_stop_is_two_minutes_with_notice(self):
+        self.assertEqual(voice.AUTO_STOP_SILENCE, 120.0)
+        self.assertLessEqual(voice.SPEECH_LEVEL_THRESHOLD, 0.03)
+        notices, stopped = [], []
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = voice.VoiceEngine(
+                on_notice=notices.append, on_stopped=stopped.append,
+                log_base=tmp)
+            engine.state = "recording"
+            zeros = np.zeros((1600, 1), dtype=np.float32)
+            with mock.patch.object(voice, "AUTO_STOP_SILENCE", 0.05):
+                self._run_engine(engine, self._silence_recognizer(),
+                                 [zeros, zeros], stop=False)
+            self.assertEqual(stopped, ["silence"])
+            self.assertEqual(notices, [voice.SILENCE_NOTICE_BN])
+            with open(os.path.join(tmp, "voice.log"),
+                      encoding="utf-8") as fh:
+                self.assertIn("reason=silence", fh.read())
+
+    def test_quiet_mic_above_new_threshold_does_not_auto_stop(self):
+        notices, stopped = [], []
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = voice.VoiceEngine(
+                on_notice=notices.append, on_stopped=stopped.append,
+                log_base=tmp)
+            engine.state = "recording"
+            # rms 0.0083 -> level ~0.05: below old 0.08, above new 0.03
+            quiet = np.full((1600, 1), 0.0083, dtype=np.float32)
+            with mock.patch.object(voice, "AUTO_STOP_SILENCE", 0.05):
+                self._run_engine(engine, self._silence_recognizer(),
+                                 [quiet, quiet], stop=True)
+            self.assertEqual(stopped, ["user"])
+            self.assertEqual(notices, [])
+
+    def test_fresh_stream_per_segment_second_segment_emits(self):
+        finals = []
+        script = [("আমি", True), ("ভালো", True), ("", False)]
+
+        class FakeStream:
+            def __init__(self, text, endpoint):
+                self.text = text
+                self.endpoint = endpoint
+            def accept_waveform(self, rate, samples):
+                pass
+
+        class FakeRecognizer:
+            def __init__(self):
+                self.created = 0
+                self.resets = 0
+            def create_stream(self):
+                text, endpoint = script[min(self.created, 2)]
+                self.created += 1
+                return FakeStream(text, endpoint)
+            def is_ready(self, stream):
+                return False
+            def decode_stream(self, stream):
+                pass
+            def get_result(self, stream):
+                return stream.text
+            def is_endpoint(self, stream):
+                return stream.endpoint
+            def reset(self, stream):
+                self.resets += 1
+
+        recognizer = FakeRecognizer()
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = voice.VoiceEngine(on_final=finals.append,
+                                       log_base=tmp)
+            engine.state = "recording"
+            loud = np.ones((1600, 1), dtype=np.float32)
+            self._run_engine(engine, recognizer, [loud, loud])
+            self.assertEqual(finals, ["আমি", "ভালো"])
+            self.assertGreaterEqual(recognizer.created, 3)
+            self.assertEqual(recognizer.resets, 0)
+            with open(os.path.join(tmp, "voice.log"),
+                      encoding="utf-8") as fh:
+                log = fh.read()
+            self.assertIn("voice session started", log)
+            self.assertIn("voice final segment #1", log)
+            self.assertIn("voice final segment #2", log)
+            self.assertIn("reason=user", log)
+            self.assertNotIn("আমি", log)  # text never logged
+
+    def test_queue_cap_drops_oldest_and_logs_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = voice.VoiceEngine(log_base=tmp)
+            for i in range(voice.MAX_QUEUED_CHUNKS + 25):
+                engine._enqueue_chunk(i)
+            self.assertEqual(engine._chunks.qsize(),
+                             voice.MAX_QUEUED_CHUNKS)
+            self.assertEqual(engine._dropped_chunks, 25)
+            self.assertEqual(engine._chunks.get_nowait(), 25)
+            with open(os.path.join(tmp, "voice.log"),
+                      encoding="utf-8") as fh:
+                self.assertEqual(fh.read().count("dropping oldest"), 1)
+
+    def test_worker_error_mid_recording_reaches_ui_and_stops(self):
+        errors, stopped = [], []
+
+        class FakeStream:
+            def accept_waveform(self, rate, samples):
+                pass
+
+        class FakeRecognizer:
+            def create_stream(self):
+                return FakeStream()
+            def is_ready(self, stream):
+                return True
+            def decode_stream(self, stream):
+                raise RuntimeError("decode exploded")
+            def get_result(self, stream):
+                return ""
+            def is_endpoint(self, stream):
+                return False
+            def reset(self, stream):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = voice.VoiceEngine(
+                on_error=errors.append, on_stopped=stopped.append,
+                log_base=tmp)
+            engine.state = "recording"
+            loud = np.ones((1600, 1), dtype=np.float32)
+            self._run_engine(engine, FakeRecognizer(), [loud],
+                             stop=False)
+            self.assertEqual(stopped, ["error"])
+            self.assertEqual(len(errors), 1)
+            self.assertIn("decode exploded", errors[0])
+            self.assertEqual(engine.state, "idle")
 
 
 if __name__ == "__main__":

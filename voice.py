@@ -28,6 +28,8 @@ import time
 import traceback
 import urllib.request
 
+import netutil
+
 MODEL_NAME = "sherpa-onnx-streaming-zipformer-bn-vosk-2026-02-09"
 MODEL_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
              f"asr-models/{MODEL_NAME}.tar.bz2")
@@ -37,7 +39,11 @@ MODEL_SHA256 = "1bc89d81ee33ba7ddef8454736aeeb55e3cc1593274272485c6da342202b4b18
 MODEL_SIZE_BYTES = 87289525
 MODEL_FILES = ("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt")
 SAMPLE_RATE = 16000
-AUTO_STOP_SILENCE = 30.0    # seconds of silence -> stop listening
+AUTO_STOP_SILENCE = 120.0   # seconds of silence -> stop listening
+SPEECH_LEVEL_THRESHOLD = 0.03   # mic level (0..1) that counts as speech
+MAX_QUEUED_CHUNKS = 50     # ~5s of 0.1s chunks; older audio is dropped
+SILENCE_NOTICE_BN = ("নীরবতায় ভয়েস বন্ধ হয়েছে — "
+                     "আবার বলতে Ctrl+Alt+V চাপুন।")
 _TICK = object()            # queue sentinel; never compare ndarray == str
 
 
@@ -115,7 +121,7 @@ def _module_version(module):
 
 def _dependency_context():
     lines = []
-    for name in ("numpy", "sherpa_onnx", "sounddevice"):
+    for name in ("numpy", "sherpa_onnx", "sounddevice", "certifi"):
         try:
             module = __import__(name)
             lines.append(
@@ -133,9 +139,9 @@ def _input_device_context():
         return [f"default input device: unavailable ({_short_exception(exc)})"]
     lines = []
     try:
-        lines.append(f"sounddevice default.device={sd.default.device!r}")
+        lines.append(f"default input device: sounddevice default.device={sd.default.device!r}")
     except Exception as exc:
-        lines.append(f"sounddevice default.device: {_short_exception(exc)}")
+        lines.append(f"default input device: {_short_exception(exc)}")
     try:
         devices = list(sd.query_devices())
         inputs = [(i, d) for i, d in enumerate(devices)
@@ -195,6 +201,29 @@ def log_voice_error(label, exc=None, folder=None, base=None):
                     fh.write("cause traceback:\n")
                     fh.write("".join(traceback.format_exception(
                         type(cause), cause, cause.__traceback__)))
+        return path
+    except Exception:
+        return ""
+
+
+def log_voice_event(label, detail="", base=None):
+    """Append one heartbeat line to voice.log.  Never raises.
+
+    Session start / final-segment / stop-reason lines make the next
+    "voice stopped after a while" report diagnosable from the log
+    alone.  Segment text itself is never logged (privacy) -- only
+    counts and lengths.
+    """
+    path = voice_log_path(base)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        stamp = datetime.datetime.now().astimezone().isoformat(
+            timespec="seconds")
+        line = f"[{stamp}] {label}"
+        if detail:
+            line += f" {detail}"
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
         return path
     except Exception:
         return ""
@@ -324,7 +353,11 @@ def download_model(base=None, progress=None, url=MODEL_URL,
     os.makedirs(root, exist_ok=True)
     archive = os.path.join(root, MODEL_NAME + ".tar.bz2.part")
     final_archive = os.path.join(root, MODEL_NAME + ".tar.bz2")
-    open_url = opener or (lambda u: urllib.request.urlopen(u, timeout=60))
+    def _default_open(u):
+        req = urllib.request.Request(
+            u, headers={"User-Agent": "KolomKeyboard-VoiceModel"})
+        return netutil.open_url(req, timeout=60)
+    open_url = opener or _default_open
     try:
         with open_url(url) as response, open(archive, "wb") as out:
             total = 0
@@ -346,8 +379,10 @@ def download_model(base=None, progress=None, url=MODEL_URL,
         raise
     except Exception as exc:
         _remove_quietly(archive)
-        raise VoiceError("মডেল ডাউনলোড হয়নি। ইন্টারনেট সংযোগ দেখে "
-                         "আবার চেষ্টা করুন।") from exc
+        raise VoiceError(
+            "মডেল ডাউনলোড হয়নি।\n\n"
+            + netutil.classify_error(exc)
+            + "\nআবার চেষ্টা করুন।") from exc
     if not verify_archive(archive, expected_sha):
         _remove_quietly(archive)
         raise VoiceError("ডাউনলোড করা মডেলের যাচাই মেলেনি (SHA-256)। "
@@ -610,7 +645,7 @@ def convert_audio_chunk(indata, source_rate, np_module=None):
     ).astype(np_module.float32)
 
 
-def open_microphone(sd, on_samples, np_module=None):
+def open_microphone(sd, on_samples, np_module=None, on_status=None):
     """Open/start an input stream, retrying device-native formats.
 
     ``on_samples`` receives 16 kHz mono float32 chunks.  Returns
@@ -643,8 +678,17 @@ def open_microphone(sd, on_samples, np_module=None):
         def callback(indata, frames, time_info, status,
                      _rate=rate):
             # PortAudio status flags (overflow etc.) are non-fatal;
-            # converted audio is still usable.
-            on_samples(convert_audio_chunk(indata, _rate, np_module))
+            # converted audio is still usable -- but report them so a
+            # degrading mic stream is visible in voice.log instead of
+            # silently producing gaps.  Never raise inside the
+            # PortAudio callback: that can kill the stream quietly.
+            try:
+                if status and on_status is not None:
+                    on_status(str(status))
+                on_samples(convert_audio_chunk(indata, _rate, np_module))
+            except Exception as exc:
+                if on_status is not None:
+                    on_status(f"callback error: {_short_exception(exc)}")
 
         kwargs = dict(samplerate=rate, channels=channels,
                       dtype="float32",
@@ -773,16 +817,23 @@ class VoiceEngine:
 
     Callbacks (called from worker threads; the app marshals them to
     the UI thread): on_partial(text), on_final(text),
-    on_error(bengali_message), on_stopped(reason) where reason is
+    on_error(bengali_message), on_notice(bengali_message) for
+    non-error stops the user should know about (silence auto-stop),
+    on_stopped(reason) where reason is
     'user' | 'cancel' | 'silence' | 'error'.
     """
 
     def __init__(self, on_partial=None, on_final=None, on_error=None,
-                 on_stopped=None):
+                 on_stopped=None, on_notice=None, log_base=None):
         self.on_partial = on_partial or (lambda text: None)
         self.on_final = on_final or (lambda text: None)
         self.on_error = on_error or (lambda msg: None)
         self.on_stopped = on_stopped or (lambda reason: None)
+        self.on_notice = on_notice or (lambda msg: None)
+        self._log_base = log_base
+        self._dropped_chunks = 0
+        self._drop_logged = False
+        self._mic_status_seen = set()
         self.state = "idle"          # idle | recording | stopping
         self.level = 0.0             # 0..1 mic level for the UI meter
         self.partial = ""
@@ -814,7 +865,7 @@ class VoiceEngine:
             validate_model_files(folder)
         except VoiceError as exc:
             log_path = log_voice_error("voice start: model files", exc,
-                                       folder=folder)
+                                       folder=folder, base=self._log_base)
             self.on_error(format_voice_error(str(exc), exc, log_path))
             return False
         self.state = "recording"
@@ -828,6 +879,33 @@ class VoiceEngine:
             name="kolom-voice")
         self._thread.start()
         return True
+
+    def _enqueue_chunk(self, samples):
+        """Queue one mic chunk, dropping the oldest when decode lags.
+
+        An unbounded queue turns a slow decode into ever-growing
+        latency that looks exactly like "voice stopped working".
+        Capping at ~5s keeps dictation near-live; drops are counted
+        and logged once per session.
+        """
+        while self._chunks.qsize() >= MAX_QUEUED_CHUNKS:
+            try:
+                self._chunks.get_nowait()
+            except queue.Empty:
+                break
+            self._dropped_chunks += 1
+            if not self._drop_logged:
+                self._drop_logged = True
+                log_voice_event(
+                    "voice queue full: dropping oldest audio chunks",
+                    f"(cap {MAX_QUEUED_CHUNKS})", base=self._log_base)
+        self._chunks.put(samples)
+
+    def _on_mic_status(self, status):
+        if status not in self._mic_status_seen:
+            self._mic_status_seen.add(status)
+            log_voice_event("voice mic status:", status,
+                            base=self._log_base)
 
     def stop(self):
         """Finish the current segment, insert it, then stop."""
@@ -851,35 +929,58 @@ class VoiceEngine:
         except VoiceError as exc:
             reason = "error"
             log_path = log_voice_error("voice dictation failed", exc,
-                                       folder=folder)
+                                       folder=folder, base=self._log_base)
             self.on_error(format_voice_error(str(exc), exc, log_path))
         except Exception as exc:
             # Never swallow this again: the old generic popup hid the
             # real recognizer/decode failure from both user and dev.
             reason = "error"
             log_path = log_voice_error("voice dictation failed", exc,
-                                       folder=folder)
+                                       folder=folder, base=self._log_base)
             self.on_error(format_voice_error(
                 "ভয়েস টাইপিং চালু করা যায়নি।", exc, log_path))
         finally:
             self.state = "idle"
             self.level = 0.0
             self.partial = ""
-            self.on_stopped(self._stop_reason or reason)
+            final_reason = self._stop_reason or reason
+            log_voice_event(
+                "voice session stopped", f"reason={final_reason} "
+                f"dropped_chunks={self._dropped_chunks}",
+                base=self._log_base)
+            if final_reason == "silence":
+                # Never stop silently: tell the user why and how to
+                # resume, then close the pill via on_stopped.
+                self.on_notice(SILENCE_NOTICE_BN)
+            self.on_stopped(final_reason)
 
     def _dictate(self, folder):
         np, sherpa_onnx, sd = _load_voice_deps()
 
         recognizer = create_recognizer(folder, sherpa_onnx)
         stream = recognizer.create_stream()
+        self._dropped_chunks = 0
+        self._drop_logged = False
+        self._mic_status_seen = set()
+        segments = 0
+        log_voice_event("voice session started", base=self._log_base)
+
+        def emit_final(text):
+            nonlocal segments
+            segments += 1
+            log_voice_event("voice final segment",
+                            f"#{segments} chars={len(text)}",
+                            base=self._log_base)
+            self.on_final(text)
 
         def on_samples(samples):
             if len(samples):
                 rms = float(np.sqrt(np.mean(np.square(samples))))
                 self.level = max(0.0, min(1.0, rms * 6.0))
-            self._chunks.put(samples)
+            self._enqueue_chunk(samples)
 
-        mic, _mic_info = open_microphone(sd, on_samples, np)
+        mic, _mic_info = open_microphone(
+            sd, on_samples, np, on_status=self._on_mic_status)
 
         last_speech = time.time()
         last_partial = ""
@@ -896,22 +997,38 @@ class VoiceEngine:
                         self._stop_reason = "silence"
                         break
                     continue
-                if self.level > 0.08:
+                if self.level > SPEECH_LEVEL_THRESHOLD:
                     last_speech = time.time()
+                elif time.time() - last_speech > AUTO_STOP_SILENCE:
+                    # Mic chunks keep flowing during silence, so the
+                    # _TICK branch alone would never fire; check here
+                    # too or auto-stop is dead code.
+                    self._stop_reason = "silence"
+                    break
                 stream.accept_waveform(SAMPLE_RATE, chunk)
                 while recognizer.is_ready(stream):
                     recognizer.decode_stream(stream)
                 text = _result_text(recognizer, stream)
+                if text.strip():
+                    # Any live result counts as speech, not only a
+                    # changed partial: a steady partial on a quiet mic
+                    # must not false-trigger the silence stop.
+                    last_speech = time.time()
                 if text != last_partial:
                     last_partial = text
                     self.partial = text
-                    if text:
-                        last_speech = time.time()
                     self.on_partial(text)
                 if recognizer.is_endpoint(stream):
                     if text.strip():
-                        self.on_final(text.strip())
-                    recognizer.reset(stream)
+                        emit_final(text.strip())
+                    # Fresh stream per segment: reset() on some
+                    # sherpa streaming models degrades/stops emitting
+                    # after a few endpoints ("works a while, then
+                    # stops").  Recreate, with reset as fallback.
+                    try:
+                        stream = recognizer.create_stream()
+                    except Exception:
+                        recognizer.reset(stream)
                     last_partial = ""
                     self.partial = ""
                     self.on_partial("")
@@ -931,9 +1048,8 @@ class VoiceEngine:
                 recognizer.decode_stream(stream)
             text = _result_text(recognizer, stream).strip()
             if text:
-                self.on_final(text)
+                emit_final(text)
         return self._stop_reason or "user"
-
 
 def _result_text(recognizer, stream):
     result = recognizer.get_result(stream)

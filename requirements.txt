@@ -5,3 +5,5 @@ Pillow>=10.0
 sherpa-onnx>=1.10
 sounddevice>=0.4.6
 numpy>=1.26
+# CA bundle for updater/model downloads in the frozen exe
+certifi>=2024.2.2

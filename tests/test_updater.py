@@ -180,3 +180,243 @@ class SingleInstanceRetryTests(unittest.TestCase):
         self.assertFalse(result)
         self.assertGreaterEqual(now[0], 15.0)
         self.assertGreater(calls[0], 10)
+
+
+# ---------------------------------------------------------------------------
+# v1.6.3: certifi SSL, retry, atom fallback, classified errors
+# ---------------------------------------------------------------------------
+import io
+import json
+import socket
+import ssl
+import urllib.error
+from unittest import mock
+
+import netutil
+
+
+class _FakeResp:
+    def __init__(self, body, headers=None):
+        self._body = body if isinstance(body, bytes) else body.encode()
+        self.headers = headers or {}
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            chunk, self._body = self._body, b""
+            return chunk
+        chunk, self._body = self._body[:n], self._body[n:]
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+_ATOM = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry><title>কলম Keyboard v1.6.3</title>
+    <link rel="alternate" type="text/html"
+      href="https://github.com/EhasanRiad/kolom-keyboard/releases/tag/v1.6.3"/>
+  </entry>
+  <entry><title>old</title>
+    <link href="https://github.com/EhasanRiad/kolom-keyboard/releases/tag/v1.6.2"/>
+  </entry>
+</feed>"""
+
+
+def _api_body(version="1.6.3"):
+    return json.dumps({
+        "tag_name": f"v{version}", "body": "notes",
+        "html_url": "https://github.com/x/y/releases/tag/v" + version,
+        "assets": [{"name": updater.ASSET_NAME, "size": 123,
+                    "browser_download_url":
+                        "https://github.com/x/y/releases/download/"
+                        f"v{version}/KolomKeyboard-Setup.exe",
+                    "digest": "sha256:AB12"}]})
+
+
+def _http_error(code, headers=None):
+    return urllib.error.HTTPError(
+        "https://api.github.com/x", code, "err", headers or {}, None)
+
+
+class FetchLatestTests(unittest.TestCase):
+    def test_api_success(self):
+        with tempfile.TemporaryDirectory() as base:
+            info = updater.fetch_latest(
+                "EhasanRiad/kolom-keyboard", base_dir=base,
+                opener=lambda req, timeout: _FakeResp(_api_body()),
+                sleep=lambda s: None)
+        self.assertEqual(info["version"], "1.6.3")
+        self.assertEqual(info["source"], "api")
+        self.assertEqual(info["sha256"], "ab12")
+
+    def test_retry_then_success(self):
+        calls = []
+
+        def opener(req, timeout):
+            calls.append(req.full_url)
+            if len(calls) < 3:
+                raise urllib.error.URLError(socket.timeout("timed out"))
+            return _FakeResp(_api_body())
+
+        with tempfile.TemporaryDirectory() as base:
+            info = updater.fetch_latest(
+                "EhasanRiad/kolom-keyboard", base_dir=base,
+                opener=opener, sleep=lambda s: None)
+            with open(os.path.join(base, "update.log"),
+                      encoding="utf-8") as fh:
+                log = fh.read()
+        self.assertEqual(info["version"], "1.6.3")
+        self.assertEqual(len(calls), 3)
+        self.assertIn("attempt 1/3 failed", log)
+        self.assertIn("timed out", log)
+
+    def test_rate_limit_falls_back_to_atom(self):
+        def opener(req, timeout):
+            if "api.github.com" in req.full_url:
+                raise _http_error(403, {"X-RateLimit-Remaining": "0"})
+            return _FakeResp(_ATOM)
+
+        with tempfile.TemporaryDirectory() as base:
+            info = updater.fetch_latest(
+                "EhasanRiad/kolom-keyboard", base_dir=base,
+                opener=opener, sleep=lambda s: None)
+        self.assertEqual(info["version"], "1.6.3")
+        self.assertEqual(info["source"], "atom")
+        self.assertEqual(info["sha256"], "")
+        self.assertTrue(info["url"].endswith(
+            "/releases/download/v1.6.3/KolomKeyboard-Setup.exe"))
+
+    def test_ssl_failure_falls_back_to_atom(self):
+        def opener(req, timeout):
+            if "api.github.com" in req.full_url:
+                raise urllib.error.URLError(
+                    ssl.SSLCertVerificationError(
+                        "CERTIFICATE_VERIFY_FAILED"))
+            return _FakeResp(_ATOM)
+
+        with tempfile.TemporaryDirectory() as base:
+            info = updater.fetch_latest(
+                "EhasanRiad/kolom-keyboard", base_dir=base,
+                opener=opener, sleep=lambda s: None)
+        self.assertEqual(info["source"], "atom")
+
+    def test_all_fail_message_classified_and_logged(self):
+        def opener(req, timeout):
+            raise urllib.error.URLError(
+                socket.gaierror("getaddrinfo failed"))
+
+        with tempfile.TemporaryDirectory() as base:
+            with self.assertRaises(updater.UpdateError) as ctx:
+                updater.fetch_latest(
+                    "EhasanRiad/kolom-keyboard", base_dir=base,
+                    opener=opener, sleep=lambda s: None)
+            msg = str(ctx.exception)
+            with open(os.path.join(base, "update.log"),
+                      encoding="utf-8") as fh:
+                log = fh.read()
+        self.assertIn("DNS", msg)
+        self.assertIn("update.log", msg)
+        self.assertNotEqual(msg.strip(), "ইন্টারনেটে আপডেট চেক করা যায়নি।")
+        self.assertIn("getaddrinfo failed", log)
+
+    def test_parse_atom(self):
+        info = updater.parse_releases_atom(
+            _ATOM, "EhasanRiad/kolom-keyboard")
+        self.assertEqual(info["tag"], "v1.6.3")
+        self.assertEqual(info["size"], 0)
+
+
+class ClassifyErrorTests(unittest.TestCase):
+    def test_rate_limit(self):
+        msg = netutil.classify_error(
+            _http_error(403, {"X-RateLimit-Remaining": "0"}))
+        self.assertIn("rate limit", msg)
+        self.assertIn("403", msg)
+
+    def test_http_404_and_500(self):
+        self.assertIn("404", netutil.classify_error(_http_error(404)))
+        self.assertIn("500", netutil.classify_error(_http_error(500)))
+
+    def test_ssl_timeout_dns(self):
+        self.assertIn("SSL", netutil.classify_error(urllib.error.URLError(
+            ssl.SSLCertVerificationError("CERTIFICATE_VERIFY_FAILED"))))
+        self.assertIn("timeout", netutil.classify_error(
+            urllib.error.URLError(socket.timeout("timed out"))))
+        self.assertIn("DNS", netutil.classify_error(
+            urllib.error.URLError(socket.gaierror("getaddrinfo failed"))))
+
+
+class CertifiContextTests(unittest.TestCase):
+    def test_context_uses_certifi_cafile(self):
+        fake_certifi = mock.Mock()
+        fake_certifi.where.return_value = "/fake/cacert.pem"
+        sentinel = object()
+        with mock.patch.dict("sys.modules", {"certifi": fake_certifi}), \
+                mock.patch.object(netutil.ssl, "create_default_context",
+                                  return_value=sentinel) as create:
+            netutil._context = None
+            try:
+                self.assertIs(netutil.ssl_context(), sentinel)
+                create.assert_called_once_with(cafile="/fake/cacert.pem")
+            finally:
+                netutil._context = None
+
+    def test_open_url_passes_context(self):
+        sentinel = object()
+        with mock.patch.object(netutil, "ssl_context",
+                               return_value=sentinel), \
+                mock.patch.object(netutil.urllib.request, "urlopen",
+                                  return_value="resp") as urlopen:
+            self.assertEqual(netutil.open_url("https://x", timeout=5),
+                             "resp")
+            urlopen.assert_called_once_with(
+                "https://x", timeout=5, context=sentinel)
+
+
+class DownloadErrorTests(unittest.TestCase):
+    def test_download_failure_classified(self):
+        def opener(req, timeout):
+            raise urllib.error.URLError(socket.timeout("timed out"))
+
+        with tempfile.TemporaryDirectory() as base:
+            with self.assertRaises(updater.UpdateError) as ctx:
+                updater.download(
+                    {"url": "https://github.com/x/y/KolomKeyboard-Setup.exe",
+                     "size": 0, "sha256": ""},
+                    opener=opener, base_dir=base)
+        self.assertIn("timeout", str(ctx.exception))
+        self.assertIn("update.log", str(ctx.exception))
+
+
+class SelfTestTests(unittest.TestCase):
+    def test_self_test_report_and_exit_code(self):
+        import selftest
+        fake = mock.Mock()
+        fake.__version__ = "9.9"
+        fake.where.return_value = __file__  # existing non-empty file
+        with tempfile.TemporaryDirectory() as base:
+            out = os.path.join(base, "kolom-selftest.txt")
+            code, report = selftest.run_self_test(
+                out_path=out, import_module=lambda name: fake)
+            with open(out, encoding="utf-8") as fh:
+                written = fh.read()
+        self.assertEqual(code, 0, report)
+        self.assertIn("SELF-TEST PASSED", report)
+        self.assertEqual(written, report)
+
+    def test_self_test_failure_exit_1(self):
+        import selftest
+
+        def boom(name):
+            raise ImportError(f"no {name}")
+
+        with tempfile.TemporaryDirectory() as base:
+            code, report = selftest.run_self_test(
+                out_path=os.path.join(base, "x.txt"),
+                import_module=boom)
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL import numpy", report)
