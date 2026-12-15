@@ -26,7 +26,12 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=yes
+; Do NOT let Inno/Restart Manager close the app: during self-update the
+; detached helper waits until KolomKeyboard.exe has fully exited before
+; running this installer, and RM closing silently aborted the install
+; (old exe stayed locked, old version remained).  Manual installs while
+; the app is running will prompt about the locked file as usual.
+CloseApplications=no
 RestartApplications=no
 VersionInfoVersion={#MyAppVersion}
 VersionInfoCompany=Ehasan Riad

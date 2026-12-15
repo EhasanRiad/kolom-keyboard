@@ -468,19 +468,34 @@ class KolomApp:
             self.root.after(300, lambda: self._open_window("settings"))
         self.root.mainloop()
 
-    def quit(self):
-        save_settings(self.settings)
+    def _cleanup_before_exit(self):
+        """Best-effort shutdown of settings/voice/hook/tray.
+
+        Every step is guarded: during self-update this runs right before
+        os._exit(0), and a failure here must never keep the process (and
+        therefore KolomKeyboard.exe) alive.
+        """
+        try:
+            save_settings(self.settings)
+        except Exception:
+            pass
         try:
             self.voice_engine.cancel()
         except Exception:
             pass
-        if self.hook:
-            self.hook.stop()
-        if self.tray:
-            try:
+        try:
+            if self.hook:
+                self.hook.stop()
+        except Exception:
+            pass
+        try:
+            if self.tray:
                 self.tray.stop()
-            except Exception:
-                pass
+        except Exception:
+            pass
+
+    def quit(self):
+        self._cleanup_before_exit()
         self.root.after(0, self.root.destroy)
 
     # -- tray ----------------------------------------------------------------
@@ -739,13 +754,20 @@ class KolomApp:
             self._update_win.destroy()
             self._update_win = None
         try:
+            # Spawns the detached helper only; the installer itself runs
+            # after this process is fully gone (see updater.py).
             updater.launch_installer(path)
         except Exception:
+            updater.log_update("helper spawn failed; staying on "
+                               f"v{APP_VERSION}")
             self._update_message("ইনস্টলার চালু করা যায়নি।", error=True)
             return False
-        # Quit now so the installer can replace KolomKeyboard.exe; it
-        # relaunches the app (in the tray) when it finishes.
-        self.quit()
+        # Hard-exit promptly: a normal Tk quit can leave the PyInstaller
+        # onefile parent/child alive and KolomKeyboard.exe locked, which
+        # silently aborted the silent install in v1.5.0 -> v1.6.0.  The
+        # helper waits for the exe to disappear, installs, relaunches.
+        updater.log_update("app hard-exiting for update helper")
+        updater.hard_exit(cleanup=self._cleanup_before_exit)
         return True
 
     # -- floating mode indicator ----------------------------------------------
@@ -1758,8 +1780,29 @@ class KolomApp:
 _mutex_handle = None  # kept alive for the life of the process
 
 
-def _single_instance():
-    """True if we are the first instance (Windows named mutex)."""
+def _wait_for_single_instance(acquire, timeout=15.0, interval=0.25,
+                              sleep=None, clock=None):
+    """Retry ``acquire`` until it succeeds or ``timeout`` seconds pass.
+
+    Factored out for tests.  During a self-update the old instance may
+    still be exiting when the relaunched app starts; without this wait
+    the new instance saw the mutex, showed "already running" (or, for
+    --background launches, exited silently) and nothing was left running.
+    """
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+    deadline = clock() + timeout
+    while True:
+        if acquire():
+            return True
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return False
+        sleep(min(interval, remaining))
+
+
+def _try_acquire_mutex():
+    """One attempt at the single-instance mutex; True if we own it."""
     global _mutex_handle
     try:
         import ctypes
@@ -1768,11 +1811,30 @@ def _single_instance():
         kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL,
                                           wintypes.LPCWSTR]
         kernel32.CreateMutexW.restype = wintypes.HANDLE
-        _mutex_handle = kernel32.CreateMutexW(
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.CreateMutexW(
             None, False, "KolomKeyboardSingleInstance")
-        return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            # Close our duplicate handle before retrying, otherwise the
+            # named mutex object stays alive through us even after the
+            # old instance exits and every retry would still "exist".
+            if handle:
+                kernel32.CloseHandle(handle)
+            return False
+        _mutex_handle = handle
+        return True
     except Exception:
         return True
+
+
+def _single_instance(timeout=15.0):
+    """True if we are the first instance (Windows named mutex).
+
+    Waits up to ``timeout`` seconds for a previous instance to finish
+    exiting (self-update relaunch race) before giving up.
+    """
+    return _wait_for_single_instance(_try_acquire_mutex, timeout=timeout)
 
 
 def main():
@@ -1781,13 +1843,17 @@ def main():
               "Run the tests (python -m unittest) to check the engine.")
         return 1
     if not _single_instance():
-        try:
-            import ctypes
-            ctypes.WinDLL("user32").MessageBoxW(
-                None, "কলম Keyboard ইতিমধ্যে চলছে (সিস্টেম ট্রে দেখুন)।",
-                APP_NAME_BN, 0x40)
-        except Exception:
-            pass
+        # Background launches (autostart, installer [Run], update helper)
+        # can legitimately race each other; the winner is already running,
+        # so exit silently instead of popping up "already running".
+        if "--background" not in sys.argv:
+            try:
+                import ctypes
+                ctypes.WinDLL("user32").MessageBoxW(
+                    None, "কলম Keyboard ইতিমধ্যে চলছে (সিস্টেম ট্রে দেখুন)।",
+                    APP_NAME_BN, 0x40)
+            except Exception:
+                pass
         return 0
     try:
         KolomApp().run()
