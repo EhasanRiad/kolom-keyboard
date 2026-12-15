@@ -133,9 +133,9 @@ def _input_device_context():
         return [f"default input device: unavailable ({_short_exception(exc)})"]
     lines = []
     try:
-        lines.append(f"sounddevice default.device={sd.default.device!r}")
+        lines.append(f"default input device: sounddevice default.device={sd.default.device!r}")
     except Exception as exc:
-        lines.append(f"sounddevice default.device: {_short_exception(exc)}")
+        lines.append(f"default input device: {_short_exception(exc)}")
     try:
         devices = list(sd.query_devices())
         inputs = [(i, d) for i, d in enumerate(devices)
