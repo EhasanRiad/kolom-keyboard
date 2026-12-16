@@ -15,5 +15,8 @@ if __name__ == "__main__":
         # or take the single-instance mutex.
         from selftest import run_self_test
         raise SystemExit(run_self_test()[0])
-    from app import main
+    try:
+        from app_qt import main          # v2: Qt UI
+    except Exception:                    # PySide6 missing -> classic Tk UI
+        from app import main
     raise SystemExit(main())

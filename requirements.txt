@@ -7,3 +7,4 @@ sounddevice>=0.4.6
 numpy>=1.26
 # CA bundle for updater/model downloads in the frozen exe
 certifi>=2024.2.2
+PySide6-Essentials>=6.6   # v2.0 Qt UI (smooth, shadows, Bengali shaping)
