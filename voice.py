@@ -434,15 +434,72 @@ VOICE_COMMANDS = (
     ("দাঁড়ি", "।"),
     ("কমা", ","),
 )
-_COMMAND_RE = re.compile(
-    r"(?<!\S)(" + "|".join(re.escape(p) for p, _ in VOICE_COMMANDS) + r")(?!\S)")
-_COMMAND_MAP = dict(VOICE_COMMANDS)
+def _canon(text):
+    """Spelling-tolerant key: the ASR spells the same spoken word many
+    ways (দাঁড়ি / দাড়ি / দাড়ী, চিহ্ন / চিন্হ), so compare with the
+    chandrabindu, nukta, hasanta, ZWJ/ZWNJ and long/short vowel
+    differences removed."""
+    import unicodedata
+    out = unicodedata.normalize("NFC", text or "")
+    for ch in ("\u200c", "\u200d", "\u0981", "\u09bc", "\u09cd"):
+        out = out.replace(ch, "")
+    return out.replace("\u09c0", "\u09bf").replace("\u09c2", "\u09c1")
+
+
+# Extra spoken variants the recognizer really produces (matched with
+# _canon, spaces ignored).  "প্রশ্ন" alone is NOT a command: it is a
+# normal word ("question").
+_EXTRA_PHRASES = (
+    ("দাঁড়ি", "।"), ("দাড়ি", "।"), ("দাড়ী", "।"), ("দাঁড়ী", "।"),
+    ("দারি", "।"), ("পূর্ণচ্ছেদ", "।"), ("পূর্ণছেদ", "।"),
+    ("প্রশ্নচিহ্ন", "?"), ("প্রশ্ন চিন্হ", "?"), ("প্রশ্ন চিন্ন", "?"),
+    ("প্রশ্নবোধক", "?"), ("কোয়েশ্চেন মার্ক", "?"), ("কোশ্চেন মার্ক", "?"),
+    ("কোমা", ","),
+    ("নিউ লাইন", "\n"), ("নতুন প্যারাগ্রাফ", "\n\n"),
+    ("নিউ প্যারাগ্রাফ", "\n\n"),
+)
+_PHRASE_MAP = {}
+for _phrase, _symbol in tuple(VOICE_COMMANDS) + _EXTRA_PHRASES:
+    _PHRASE_MAP[_canon(_phrase).replace(" ", "")] = _symbol
+_QUESTION_WORD = _canon("প্রশ্ন")
+_CHIHNO = _canon("চিহ্ন")
+
+
+def _looks_like_chihno(token):
+    """Mis-heard 'চিহ্ন' right after 'প্রশ্ন' (চিনহ, চিহ্ণ, চিন্ন ...)."""
+    import difflib
+    key = _canon(token)
+    return len(key) >= 3 and key.startswith("চি") \
+        and difflib.SequenceMatcher(None, key, _CHIHNO).ratio() >= 0.6
 
 
 def apply_voice_commands(text):
     """Replace spoken command words with punctuation, tidying the
     spaces around them: 'আমি ভালো আছি দাঁড়ি' -> 'আমি ভালো আছি।'"""
-    text = _COMMAND_RE.sub(lambda m: _COMMAND_MAP[m.group(1)], text or "")
+    tokens = (text or "").split(" ")
+    out, i = [], 0
+    while i < len(tokens):
+        if not tokens[i]:
+            i += 1
+            continue
+        for n in (3, 2, 1):
+            chunk = tokens[i:i + n]
+            if len(chunk) < n or not all(chunk):
+                continue
+            symbol = _PHRASE_MAP.get(_canon("".join(chunk)))
+            if symbol is not None:
+                out.append(symbol)
+                i += n
+                break
+        else:
+            if i + 1 < len(tokens) and _canon(tokens[i]) == _QUESTION_WORD \
+                    and tokens[i + 1] and _looks_like_chihno(tokens[i + 1]):
+                out.append("?")
+                i += 2
+            else:
+                out.append(tokens[i])
+                i += 1
+    text = " ".join(out)
     text = re.sub(r"[ \t]+([।,?])", r"\1", text)      # no space before punct
     text = re.sub(r"[ \t]*\n[ \t]*", "\n", text)       # clean around newlines
     text = re.sub(r" {2,}", " ", text)

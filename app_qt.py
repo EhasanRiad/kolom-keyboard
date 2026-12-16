@@ -914,6 +914,14 @@ class KolomQtApp(QObject):
         return self._voice_rect
 
     def _voice_insert(self, raw_text):
+        if os.environ.get("KOLOM_DEBUG_VOICE"):
+            try:
+                path = os.path.join(os.path.dirname(settings_path()),
+                                    "voice-raw.log")
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(f"{time.strftime('%H:%M:%S')} {raw_text!r}\n")
+            except Exception:
+                pass
         insert = self._voice_formatter.format(raw_text)
         if not insert:
             return

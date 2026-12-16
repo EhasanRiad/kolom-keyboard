@@ -41,6 +41,23 @@ class VoiceCommandTests(unittest.TestCase):
             voice.apply_voice_commands("প্রথম নতুন অনুচ্ছেদ দ্বিতীয়"),
             "প্রথম\n\nদ্বিতীয়")
 
+    def test_dari_spelling_variants(self):
+        for spoken in ("দাড়ি", "দাঁড়ি", "দাড়ী", "দাঁড়ী", "দারি"):
+            self.assertEqual(
+                voice.apply_voice_commands(f"আমি ভালো আছি {spoken}"),
+                "আমি ভালো আছি।", spoken)
+
+    def test_question_mark_variants(self):
+        for spoken in ("প্রশ্নচিহ্ন", "প্রশ্ন চিহ্ন", "প্রশ্ন চিন্হ",
+                       "প্রশ্ন চিন্ন", "প্রশ্ন চিহ্ণ", "প্রশ্নবোধক"):
+            self.assertEqual(
+                voice.apply_voice_commands(f"কেমন আছো {spoken}"),
+                "কেমন আছো?", spoken)
+
+    def test_plain_word_proshno_is_not_a_command(self):
+        self.assertEqual(voice.apply_voice_commands("আমার একটি প্রশ্ন আছে"),
+                         "আমার একটি প্রশ্ন আছে")
+
     def test_command_word_inside_word_untouched(self):
         # কমা inside a longer word must not become punctuation.
         self.assertEqual(voice.apply_voice_commands("কমাল"), "কমাল")
