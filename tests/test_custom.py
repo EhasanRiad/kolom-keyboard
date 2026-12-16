@@ -19,7 +19,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from controller import KeyboardController
 from custom import (CustomSuggestions, clean_entry, export_payload,
-                    parse_entries, parse_import, seed_path)
+                    migrate_entries, parse_entries, parse_import,
+                    seed_path, _text_hash)
 from suggestions import SuggestionEngine
 
 VK_TAB, VK_ESCAPE, VK_SPACE, VK_BACK = 0x09, 0x1B, 0x20, 0x08
@@ -65,6 +66,9 @@ def jobs_text(jobs):
         elif kind == "shift_enter":
             shift_enters += 1
             text.append("\n")
+        elif kind == "paste":
+            back += payload[0]
+            text.append(payload[1])
         elif kind == "key":
             text.append({VK_RETURN: "\n", VK_TAB: "\t"}.get(payload, ""))
     return back, "".join(text), shift_enters
@@ -133,6 +137,53 @@ class StoreTest(unittest.TestCase):
             with open(user, encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), "{broken")
 
+    def test_seed_migration_replaces_old_preserves_user(self):
+        old = [{"name": "সালাম", "text": "পুরোনো চাপা লেখা"},
+               {"name": "অ্যাডমিন পুরোনো", "text": "অ্যাডমিন লেখা"}]
+        old_hashes = {e["name"]: _text_hash(e["text"]) for e in old}
+        new_seed = [{"name": "সালাম", "text": "নতুন\nফরম্যাটসহ"},
+                    {"name": "প্রাইস", "text": "দাম\nName -"}]
+        # Untouched old seed only -> exactly the new seed.
+        self.assertEqual(migrate_entries(old, new_seed, old_hashes),
+                         new_seed)
+        # User-added + user-edited entries survive; edited wins.
+        existing = old + [{"name": "আমার নিজের", "text": "নিজের লেখা"},
+                          {"name": "প্রাইস", "text": "আমার বদলানো দাম"}]
+        # প্রাইস edited is not in old seed, সালাম untouched replaced.
+        result = migrate_entries(existing, new_seed, old_hashes)
+        self.assertEqual([e["name"] for e in result],
+                         ["সালাম", "প্রাইস", "আমার নিজের"])
+        self.assertEqual(result[0]["text"], "নতুন\nফরম্যাটসহ")
+        self.assertEqual(result[1]["text"], "আমার বদলানো দাম")
+        self.assertEqual(result[2]["text"], "নিজের লেখা")
+
+    def test_load_migrates_v210_user_file_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            user = os.path.join(tmp, "custom_suggestions.json")
+            seed = os.path.join(tmp, "seed.json")
+            with open(seed, "w", encoding="utf-8") as fh:
+                json.dump(export_payload(ENTRIES), fh, ensure_ascii=False)
+            # v2.1.0 user file: no seed_version, old collapsed entries
+            # (names from the real old seed, untouched texts unknown
+            # here, so use a user-added entry to prove preservation
+            # and check the new seed lands + version is stamped).
+            with open(user, "w", encoding="utf-8") as fh:
+                json.dump({"app": "Kolom Keyboard", "kind": "x",
+                           "version": "", "entries": [
+                               {"name": "আমার নিজের",
+                                "text": "নিজের লেখা"}]},
+                          fh, ensure_ascii=False)
+            store = CustomSuggestions.load(user, seed=seed)
+            names = [e["name"] for e in store.entries]
+            self.assertIn("দাম", names)          # new seed arrived
+            self.assertIn("আমার নিজের", names)   # user entry kept
+            with open(user, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["seed_version"], 2)
+            # Second load: no re-migration, deletes stick.
+            store.delete(0)
+            again = CustomSuggestions.load(user, seed=seed)
+            self.assertEqual(len(again.entries), len(store.entries))
+
     def test_import_export_shapes_and_merge(self):
         store = CustomSuggestions(entries=ENTRIES)
         payload = export_payload(store.entries, "2.1.0")
@@ -166,10 +217,17 @@ class StoreTest(unittest.TestCase):
     def test_bundled_seed_is_valid_examples(self):
         with open(seed_path(), encoding="utf-8") as fh:
             entries = parse_entries(json.load(fh))
-        self.assertEqual(len(entries), 170)
+        self.assertEqual(len(entries), 142)  # Mine only, exact format
         names = [e["name"] for e in entries]
         self.assertEqual(len(names), len(set(names)))
         self.assertIn("সালাম", names)
+        self.assertEqual(names[-1], "অর্ডার করতে নিচের তথ্যগুলি দিন")
+        self.assertNotIn("অভিযোগ ফ্রম", names)   # Admin, excluded
+        self.assertNotIn("শপের ঠিকানা", names)   # Admin, excluded
+        self.assertGreaterEqual(
+            sum("\n" in e["text"] for e in entries), 80)
+        price = next(e for e in entries if e["name"] == "প্রাইস")
+        self.assertIn("\nName - \nMobile", price["text"])  # exact line breaks
 
 
 class CustomPopupTest(unittest.TestCase):
@@ -223,7 +281,8 @@ class CustomPopupTest(unittest.TestCase):
         back, text, shift_enters = jobs_text(d["jobs"])
         self.assertEqual(back, len("দাম"))
         self.assertEqual(text, ENTRIES[0]["text"])   # exact, no space
-        self.assertEqual(shift_enters, 2)            # never plain Enter
+        self.assertEqual(shift_enters, 0)            # one paste job
+        self.assertEqual([k for k, _p in d["jobs"]], ["paste"])
         self.assertEqual(d["suggestions"], [])
         self.assertIsNone(d["committed"])            # name not learned
         self.assertFalse(ctl.engine.active)          # tracking dropped
@@ -321,7 +380,7 @@ class SettingsAndWiringTest(unittest.TestCase):
 
     def test_version_and_workflow_seed_bundled(self):
         from version import APP_VERSION
-        self.assertEqual(APP_VERSION, "2.1.0")
+        self.assertEqual(APP_VERSION, "2.1.1")
         root = os.path.join(os.path.dirname(__file__), "..")
         with open(os.path.join(
                 root, ".github", "workflows", "build-windows.yml"),
