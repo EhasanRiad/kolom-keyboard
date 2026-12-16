@@ -484,9 +484,9 @@ class KeyboardController:
             # Insert the full saved text exactly (multiline
             # preserved, no forced trailing space -- a saved
             # message is finished text, and an extra space in a
-            # chat box is the user's to add).  Newlines go as
-            # Shift+Enter jobs so a chat app does not SEND the
-            # message line by line.
+            # chat box is the user's to add).  One paste job
+            # inserts it instantly with line breaks intact, so
+            # a chat app never SENDS it line by line.
             jobs = []
             if self.engine.preview_active:
                 diff = self.engine.restore_preview()
@@ -660,17 +660,10 @@ def _diff_job(diff):
 
 
 def _exact_text_job(diff):
-    """Diff for a saved custom message: like _diff_job, but line
-    breaks are Shift+Enter, never plain Enter -- in a chat box a
-    plain Enter would send the message line by line instead of
-    inserting it.  Tabs stay literal text."""
+    """Diff for a saved custom message -> one ("paste", ...) job:
+    the worker deletes the typed word, then inserts the whole
+    message in one shot (clipboard Ctrl+V, batched SendInput
+    fallback -- fast_insert.py).  Char-by-char + Shift+Enter per
+    line took seconds on long messages (v2.1.1 speed fix)."""
     backspaces, insert = diff
-    jobs = []
-    if backspaces:
-        jobs.append(("backspace", backspaces))
-    for i, line in enumerate(insert.split("\n")):
-        if i:
-            jobs.append(("shift_enter", None))
-        if line:
-            jobs.append(("text", line))
-    return ("sequence", jobs)
+    return ("paste", (backspaces, insert))

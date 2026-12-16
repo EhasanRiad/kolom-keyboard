@@ -1,4 +1,4 @@
-"""আমার নিজের সাজেশন (custom snippets) for Kolom Keyboard v2.1.0.
+"""আমার নিজের সাজেশন (custom snippets) for Kolom Keyboard v2.1.0, seed migration v2.1.1.
 
 Pure Python, no platform/Qt imports: entries are {name, text} pairs --
 a short trigger name the user types, and the big saved message under
@@ -9,7 +9,13 @@ passes the path).  On first run, when the user file does not exist
 yet, the bundled custom_seed.json is loaded and copied into the user
 file, so the shipped examples (or the owner's saved messages dropped
 into the seed before a build) are editable/deletable like any entry
-and are never re-seeded over the user's own list afterwards.
+and are never re-seeded over the user's own list afterwards --
+except a seed-version migration: v2.1.0 shipped a collapsed-
+formatting seed (Mine+Admin); v2.1.1 seed_version 2 is Mine-only
+with exact formatting.  On upgrade, entries still identical to
+the old seed are replaced by the new seed, while user-added or
+user-edited entries are preserved (edited same-name entries win
+over the new seed text).
 
 File format (user file, seed file, export file all share it):
 
@@ -22,6 +28,7 @@ Import also accepts a bare list of {name, text} objects and a plain
 {"নাম": "লেখা", ...} mapping, so hand-made files still load.
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -30,6 +37,183 @@ from suggestions import normalize
 
 KIND = "kolom-custom-suggestions"
 SEED_NAME = "custom_seed.json"
+SEED_VERSION = 2
+
+# v2.1.0 seed (170 entries, collapsed formatting): name -> sha256[:16]
+# of the normalized text, so migration can tell untouched old-seed
+# entries from ones the user added/edited.
+OLD_SEED_HASHES = {
+    'OEM বা 1:1': '659472b76348a9c8',
+    'অফার বন্ধ': 'c7307ccf2a8d9d7b',
+    'অর্ডার': 'b5a35e67c9316504',
+    'অর্ডার ইডিট': 'ea08de449c2f8023',
+    'অর্ডার করতে তথ্য দিন': 'cb5d18f1c2268b01',
+    'অর্ডার স্ট্যাটাস': 'fa998e78c80d54c1',
+    'অর্ডার ১': 'dcf82d20c1d75360',
+    'অর্ডার ২': '41bc96ce5d14ed71',
+    'অ্যাডভান্স': '9569e0e59c73ad33',
+    'অ্যালকোহল': '24236804092cad6b',
+    'আউট অফ স্টক': 'd6fe87feffba8300',
+    'আউটলেট নাম্বার বন্ধ': '93e8b965bb5e1d80',
+    'আউটলেট স্টক': 'a1e8acc384bcde41',
+    'আতর': 'f114b2eff8b289c7',
+    'আতর অরিজিনাল?': '479b4e3233a9772d',
+    'আতরের লংজিভিটি': '7afe909f97ac3023',
+    'আপনাকে সন্তুষ্ট করতে না পারায় আমরা ক্ষমাপ্রার্থী স্যার': 'bfab381581025b3b',
+    'আমাদের কোনো হোয়াটসঅ্যাপ নাম্বার নেই': '5c2ff9ae87b4422f',
+    'আর্জেন্ট': '4826c4062a06eed7',
+    'আলাদাভাবে কুরিয়ার করা হবে': '79262c95eafc80eb',
+    'ইনভয়েস': '510e72a0c70bc144',
+    'উত্তরা': '56031d91ec6f7357',
+    'এক্সচেঞ্জ ফরম': 'd84af57d02b8c7f3',
+    'এফিলিয়েট পার্টনার': '349fc475e214bfa4',
+    'এভেইলেবল প্রোডাক্ট': 'ba2551e1581a5f97',
+    'এভেইলেভল নেই': 'ae692f0f144f6369',
+    'ওয়াচ': '8a02dfeeb9c2f8aa',
+    'ওয়ারী': '56aaad8b2184d34b',
+    'ওয়ালাইকুম আসসালাম': '070c6e6ce86a97c8',
+    'ওয়েবসাইট': '12fa8b452ba1ba6d',
+    'ওয়েবসাইট ইস্যু': '6e5596683a931879',
+    'ওয়েবসাইটে অর্ডার করলে কনফার্ম হয়ে যায়': 'c66301ca734a746b',
+    'কক্সবাজার': '7ba6999fb7c77ca0',
+    'কবে রিসিভ?': '411fd6f5d1017363',
+    'কম্বো অফার': '1d160c42f36b0760',
+    'কম্বো কাস্টমাইজ': 'da0056f0f5b4dd85',
+    'কম্বো সিঙ্গেল': 'f0ef26407e7e3016',
+    'কাস্টমার কেয়ার': '4f5d226408441af3',
+    'কুপন ২০২৬': '1316c085089e7a62',
+    'কুমিল্লা': 'dc98f549ff8dc075',
+    'কুরিয়ার': '9f3b2bc317e3b206',
+    'কুরিয়ার করতে দেরি হলে': '84ee2f0f7cbb7f08',
+    'কুরিয়ার হয়ে গেলে': 'ab55f42c24a9f3d3',
+    'কুষ্টিয়া': '4a4e500236b878ab',
+    'কেউ ছবি দিলে': '9e3d2e023a928826',
+    'কোটি': '084116a9e29d19e2',
+    'কোন প্রোডাক্ট?': '6e4a931c9dd71e6d',
+    'কোয়ালিটি কেমন?': 'b2be63d582d60f84',
+    'ক্যান্সেল': 'a843c21e5d87d40f',
+    'ক্যান্সেল নাম্বার': 'd71a43b14b68def0',
+    'খিলগাও': 'd730dbf60cc67bbd',
+    'খুলনা': '6034d0aa29634d05',
+    'চট্টগ্রাম': '86f72c7ccc376537',
+    'চেক করে নিতে পারবেন।': 'd0000ff22f7865eb',
+    'ছবি দিন': 'ba4ae7f5c58f0988',
+    'ছবি দেওয়া সম্ভব নয়': '920142e078cc06cd',
+    'ছবি নেই': '4db4f976344e42fb',
+    'ছবি পার্থক্য': 'd6cedf1d66ed38e4',
+    'জ গি': '7ec70a960107fc45',
+    'জাযাকাল্লাহু খাইরান': 'b712f1d9d2567c18',
+    'জার্সি কম্বো': '7fa6dcede4479fb8',
+    'জার্সি কালেকশন': 'b773229aad755a7b',
+    'জ্যাকেট': '7f34f797676b8735',
+    'ঝিনাইদহ': '7e3d53151643e8e1',
+    'টি-শার্ট': 'c65ddb0a4e331b31',
+    'টুপি': '26b4df80525c5cbb',
+    'ট্রাউজার': '78e87bb37786bd24',
+    'ডেলিভারি চার্জ': '3793a8456037a90a',
+    'ডেলিভারি চার্জ (২)': '2f9f5b263adf4ddf',
+    'ডেলিভারি চার্জ ১': '6878d86fde90fc3c',
+    'ডেলিভারি চার্জ ২': '4342e7f42d42367c',
+    'ডেলিভারি ফ্রি': 'c967c178ab4c7e2e',
+    'ড্রপ শোল্ডার': 'faccfc2ac97a6b2f',
+    'ঢাকা': '1712f5df355e0c12',
+    'থোব': 'aedec9ffe3c6dcd0',
+    'দাম জানতে চাইলে': '71d00bd7f93c3bce',
+    'দাম ফিক্সড': '64b841f073eed921',
+    'দাম ফিক্সড (২)': '74bd55c3ed41bad4',
+    'দিনাজপুর': 'a63714481a75d27e',
+    'দুঃখিত': 'b14193becd7e286b',
+    'ধৌত': '614fc9bab46c22e6',
+    'নতুন আউটলেট নিতে চাইলে': '73a0b510d15c80cb',
+    'নরসিংদী': '2fae465d20af63c7',
+    'নারায়ণগঞ্জ': '587305ce0fcc51bd',
+    'নিয়োগ ইনবক্সে নাই': 'c37d7ca95fbb5843',
+    'নিয়োগের জন্য ফরম': '004da0f28ca406f1',
+    'নেগেটিভ কমেন্ট': '3e9e0f13a68b049b',
+    'নোয়াখালি': '9d3b663252d70374',
+    'পরামর্শ': 'bb4c56d90d617d2f',
+    'পাইকারি': 'a3363d6070e711d8',
+    'পাঞ্জাবি': 'c66f819717f8d556',
+    'পার লং': '0aa799fd5ee1acf1',
+    'পারফিউম': '27b88ffd90d78867',
+    'পার্শিয়াল': 'd6aa8e222543aff8',
+    'পোলো': 'b3ad6637cbcd655a',
+    'প্যান্ট': '9501d006ceb3a5cb',
+    'প্রসেসিং': 'c250b3feb07f48d7',
+    'প্রাইস': 'd94321e6be6841a5',
+    'প্রাইস (২)': 'ad59d4a6d290b284',
+    'প্রাইস (৩)': '415f648005c40c0b',
+    'প্রাইস ১': '18555ac075baa0b7',
+    'প্রাইস ২': '672ae27f34be06d9',
+    'প্রোডাক্ট সাজেস্ট': '4cb06df7718da3d6',
+    'ফরম': '7576d8804ac4da93',
+    'ফর্মের তথ্য': 'f774e48d3dc603ae',
+    'ফুল প্রাইস': 'e4a8609ad91113cf',
+    'ফ্রি গিফট অফার ক্লোজ': 'af170c040168ae2c',
+    'ফ্ল্যাশ সেল': 'd6960962ca83eba2',
+    'বগুড়া': 'f5d11143e8470ab1',
+    'বরিশাল': '7be39504b985d059',
+    'বসুন্ধরা': 'e771ecea1fb1c2d6',
+    'বাখারাত': '1c6084ae02925b02',
+    'বাচ্চাদের কাপড়': 'a903a77ab2a68ce9',
+    'বিকাশ': 'a5827573b7f3027e',
+    'বিকাশ পেমেন্ট': 'dfbd0870f0c1b7a6',
+    'বিকাশ প্রাইস': '11b12e9b648502eb',
+    'বিনিয়োগ করতে চাইলে': '2053575d7a47c949',
+    'ব্রাহ্মণবাড়িয়া': 'ceb7a948390663bf',
+    'ভ্যাম্পায়ার': '1c6084ae02925b02',
+    'মন্তব্য': '3cfe5bb423382fdf',
+    'মিরপুর-১০': '5fad7c48e9a2f31f',
+    'ময়মনসিংহ': '41c5bb88b7368af5',
+    'যশোর': 'c7f06d8726767a85',
+    'রংপুর': '2bc99e3de16f16e9',
+    'রাইডারের সামনে চেক করে নিতে হবে।': '39e565a3755141b8',
+    'রাজশাহী': '6344d1fa64ad2c3c',
+    'রায়পুর': '7701279f1a8772e6',
+    'রায়েরবাগ': '66fe06ff2bf0f351',
+    'রিটার্ন পলিসি': '6a8c74737c4a1044',
+    'রিপ্লাই দিতে দেরি হলে': 'abfa33ca8d6b96f7',
+    'রিফান্ড সময়': 'f0e4ed39f62aa626',
+    'রিস্টক': '0c25ccfd6cddf645',
+    'লাইভ ট্র্যাকিং': '04dddfa845ba989c',
+    'শপ': '59a0fdd72aeb6ae5',
+    'শপ অভিযোগ': '7ebe29575020b8f2',
+    'শপ এড্রেস': 'd986f1671827eb3b',
+    'শপ এড্রেস এর সাথে': 'b9fb4edd70a6d9ca',
+    'শপ এড্রেস ১': 'fb1448313af07910',
+    'শপ এড্রেস ২': '6f4515c84957c369',
+    'শপ খোলা': 'dbb610f3e7b2d744',
+    'শপ স্টক': '065f687fa7a94317',
+    'শপ স্টক তথ্য': 'e39bb25e5330e132',
+    'শাখা নেই': '4019f48a27c60031',
+    'শার্ট': '71c6369dd2f2b6b3',
+    'শিপিং': '767541de502d7547',
+    'সকল শপ ১': '33b1579edfb5e119',
+    'সকল শপ ২': 'ec909452a3d6299d',
+    'সন্তুষ্ট করতে পারি নি': 'fa0763e78bec5bf7',
+    'সন্তুষ্ট হয়ে রিভিউ দিলে': 'de9c0c4ee64cb84e',
+    'সব প্রোডাক্ট': '2cf3e3358238fbb1',
+    'সব শপ কমেন্ট': 'fcce85c6fbf8ef26',
+    'সাইজ চার্ট': '818894d1343447b2',
+    'সাইজ সাজেস্ট': '75780d3312d8b70e',
+    'সাইজ স্টক আউট': '6e9b3426689c7485',
+    'সাতক্ষীরা': '45175177b9408b60',
+    'সাভার': '950d2bf88c187ca2',
+    'সামার ফুড': '12b7e46f85fd21cf',
+    'সালাম': 'ae5a3b75d656e73b',
+    'সালামের উত্তর': 'bbdce43d417a0efb',
+    'সিদ্ধিরগঞ্জ': '5f3e3c64cd9e27b0',
+    'সিলেট': '582f7857310d0d8b',
+    'সীতাকুণ্ড': '1c3afc8965d546e8',
+    'স্টক থাকা সাপেক্ষে অফার চলবে': '8814ee1c0eaa60ec',
+    'স্নিকার্স': 'b88a50981213ff6b',
+    'স্মার্ট ওয়াচ': '37baeda07989ccd4',
+    'হুডি': 'd7ee1ce7ff419326',
+    '১১': 'b5f2e5a05decae6e',
+    '৩': 'b411893f69f0e34a',
+    '৬টি পেজ': '473f7e16a0158cc1',
+    '৭ দিন': 'b0c4a54ea5991403',
+}
 
 
 def seed_path():
@@ -101,10 +285,38 @@ def load_entries_file(path):
         return parse_entries(json.load(fh))
 
 
-def export_payload(entries, app_version=""):
+def export_payload(entries, app_version="", seed_version=SEED_VERSION):
     return {"app": "Kolom Keyboard", "kind": KIND,
-            "version": app_version,
+            "version": app_version, "seed_version": seed_version,
             "entries": [dict(e) for e in entries]}
+
+
+def _text_hash(text):
+    norm = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(norm.strip("\n").encode("utf-8")).hexdigest()[:16]
+
+
+def migrate_entries(existing, new_seed, old_hashes=None):
+    """Old-seed user list -> new seed, preserving user work.
+
+    Untouched old-seed entries (name+text hash match) are dropped
+    and replaced by the new seed in seed order.  User-added entries
+    and edited entries (same name, different text) are kept: an
+    edited entry whose name is in the new seed keeps the user's
+    text at the seed position; other kept entries append after."""
+    old_hashes = OLD_SEED_HASHES if old_hashes is None else old_hashes
+    kept = {}
+    extras = []
+    for entry in parse_entries(existing):
+        if old_hashes.get(entry["name"]) == _text_hash(entry["text"]):
+            continue  # untouched old seed -> replaced below
+        kept[entry["name"].casefold()] = entry
+    result = []
+    for entry in parse_entries(new_seed):
+        result.append(kept.pop(entry["name"].casefold(), entry))
+    extras = [e for e in parse_entries(existing)
+              if e["name"].casefold() in kept]
+    return result + extras
 
 
 def parse_import(text):
@@ -126,9 +338,10 @@ class CustomSuggestions:
     Every mutation saves immediately (the list is small -- hundreds
     of entries at most -- and settings edits must never be lost)."""
 
-    def __init__(self, path=None, entries=None):
+    def __init__(self, path=None, entries=None, seed_version=SEED_VERSION):
         self.path = path
         self.entries = parse_entries(entries or [])
+        self.seed_version = seed_version
 
     @classmethod
     def load(cls, path, seed=None):
@@ -139,7 +352,23 @@ class CustomSuggestions:
         until the user actually changes something."""
         if path and os.path.exists(path):
             try:
-                return cls(path, load_entries_file(path))
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                entries = parse_entries(data)
+                version = data.get("seed_version", 1) \
+                    if isinstance(data, dict) else 1
+                if not isinstance(version, int) or version < SEED_VERSION:
+                    seed = seed if seed is not None else seed_path()
+                    try:
+                        new_seed = load_entries_file(seed) \
+                            if seed and os.path.exists(seed) else []
+                    except Exception:
+                        new_seed = []
+                    if new_seed:
+                        store = cls(path, migrate_entries(entries, new_seed))
+                        store.save()
+                        return store
+                return cls(path, entries)
             except Exception:
                 return cls(path, [])
         store = cls(path, [])
@@ -163,7 +392,8 @@ class CustomSuggestions:
                 os.makedirs(folder, exist_ok=True)
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(export_payload(self.entries), fh,
+                json.dump(export_payload(self.entries,
+                                     seed_version=self.seed_version), fh,
                           ensure_ascii=False, indent=2)
             os.replace(tmp, self.path)  # atomic-ish
         except Exception:
