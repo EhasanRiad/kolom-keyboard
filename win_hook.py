@@ -265,6 +265,20 @@ def send_vk(vk):
     _send_inputs([_key_input(vk, 0, 0), _key_input(vk, 0, KEYEVENTF_KEYUP)])
 
 
+VK_RETURN = 0x0D
+
+
+def send_shift_enter():
+    """Shift+Enter: line break inside a saved custom message
+    (v2.1.0) without sending it in a chat box."""
+    _send_inputs([
+        _key_input(VK_SHIFT, 0, 0),
+        _key_input(VK_RETURN, 0, 0),
+        _key_input(VK_RETURN, 0, KEYEVENTF_KEYUP),
+        _key_input(VK_SHIFT, 0, KEYEVENTF_KEYUP),
+    ])
+
+
 class HookService:
     """Owns the hook thread + output worker thread.
 
@@ -313,6 +327,8 @@ class HookService:
                     send_backspaces(payload)
                 elif kind == "key":
                     send_vk(payload)
+                elif kind == "shift_enter":
+                    send_shift_enter()
                 elif kind == "sequence":
                     for sub_kind, sub_payload in payload:
                         if sub_kind == "text":
@@ -321,6 +337,8 @@ class HookService:
                             send_backspaces(sub_payload)
                         elif sub_kind == "key":
                             send_vk(sub_payload)
+                        elif sub_kind == "shift_enter":
+                            send_shift_enter()
             except Exception:
                 pass  # never let the worker die on a bad job
 

@@ -7,7 +7,7 @@ from PySide6.QtCore import (QEasingCurve, QPointF, QRectF, Qt,
                             QVariantAnimation, Signal)
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (QAbstractButton, QDialog, QFrame, QHBoxLayout,
-                               QLabel, QListWidget, QPlainTextEdit,
+                               QLabel, QLineEdit, QListWidget, QPlainTextEdit,
                                QProgressBar, QPushButton, QScrollArea,
                                QSlider, QStackedWidget, QVBoxLayout, QWidget,
                                QCheckBox)
@@ -59,7 +59,8 @@ def app_stylesheet():
     QListWidget::item {{ padding: 6px 8px; border-radius: 6px; }}
     QListWidget::item:selected {{ background: {P['SOFT_HOVER']};
         color: {P['INK']}; }}
-    QPlainTextEdit {{ background: {P['CARD']}; border: 1px solid {P['BORDER']};
+    QPlainTextEdit, QLineEdit {{ background: {P['CARD']};
+        border: 1px solid {P['BORDER']};
         border-radius: 8px; padding: 8px; selection-background-color:
         {P['SOFT_HOVER']}; selection-color: {P['INK']}; }}
     QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
@@ -272,7 +273,8 @@ class BaseWindow(QWidget):
 # ---------------------------------------------------------------------------
 class SettingsWindow(BaseWindow):
     PAGES = (("general", "⚙", "সাধারণ"), ("modes", "ক", "মোড"),
-             ("suggestions", "★", "সাজেশন"), ("voice", "◉", "ভয়েস"),
+             ("suggestions", "★", "সাজেশন"),
+             ("custom", "✎", "আমার সাজেশন"), ("voice", "◉", "ভয়েস"),
              ("about", "●", "সম্পর্কে"))
 
     def __init__(self, app):
@@ -323,6 +325,7 @@ class SettingsWindow(BaseWindow):
         self.pages = {}
         for key, builder in (("general", self._general), ("modes", self._modes),
                              ("suggestions", self._suggestions),
+                             ("custom", self._custom),
                              ("voice", self._voice), ("about", self._about)):
             area, lay = scroll_page()
             builder(lay)
@@ -527,6 +530,130 @@ class SettingsWindow(BaseWindow):
                 "সব শেখা শব্দ মুছে ফেলবেন? সাজেশন আবার অভিধান অনুযায়ী আসবে।"):
             self.app.user_words.clear()
             self.refresh_learned()
+
+    # -- আমার নিজের সাজেশন (v2.1.0) ------------------------------------
+    def _custom(self, lay):
+        a = self.app
+        section(lay, "আমার নিজের সাজেশন",
+                "নাম লিখতে ধরলেই সাজেশন আসবে; বাছলে (Tab/ক্লিক) নামের "
+                "আন্ডারে সেভ করা পুরো লেখাটা বসে যাবে")
+        card, c = make_card()
+        self.sw_custom = switch_row(
+            c, "আমার নিজের সাজেশন চালু করুন",
+            "চালু থাকলে অভিধানের সাজেশন বন্ধ থাকবে — পপআপে ১. ইংরেজি, "
+            "২. লেখা শব্দ, তারপর আপনার সাজেশন। ↑↓ হাইলাইট, Tab/ক্লিকে "
+            "পুরো লেখা বসবে, Enter সেন্ড।",
+            a.settings.get("custom_suggestions_enabled", False),
+            a.set_custom_mode)
+        lay.addWidget(card)
+
+        section(lay, "সেভ করা সাজেশন")
+        card, c = make_card()
+        self.custom_search = QLineEdit()
+        self.custom_search.setPlaceholderText("নাম বা লেখা দিয়ে খুঁজুন…")
+        self.custom_search.textChanged.connect(
+            lambda _t: self.refresh_custom())
+        c.addWidget(self.custom_search)
+        self.custom_list = QListWidget()
+        self.custom_list.setFixedHeight(190)
+        self.custom_list.currentRowChanged.connect(self._custom_selected)
+        c.addWidget(self.custom_list)
+        self.custom_status = muted("")
+        c.addWidget(self.custom_status)
+        row = QHBoxLayout()
+        row.addWidget(make_button("নতুন সাজেশন", self._custom_new, True))
+        row.addWidget(make_button("নির্বাচিতটি মুছুন", self._custom_delete))
+        row.addWidget(make_button("ইমপোর্ট", self._custom_import))
+        row.addWidget(make_button("এক্সপোর্ট", a.export_custom))
+        row.addStretch()
+        c.addSpacing(6)
+        c.addLayout(row)
+        lay.addWidget(card)
+
+        section(lay, "নাম ও সেভ করা লেখা")
+        card, c = make_card()
+        lab = QLabel("নাম (যা লিখলে সাজেশন আসবে)")
+        lab.setStyleSheet("font-weight:700;")
+        c.addWidget(lab)
+        self.custom_name = QLineEdit()
+        self.custom_name.setPlaceholderText("যেমন: দাম")
+        c.addWidget(self.custom_name)
+        lab = QLabel("সেভ করা লেখা (বাছলে হুবহু এটাই বসবে)")
+        lab.setStyleSheet("font-weight:700;")
+        c.addSpacing(6)
+        c.addWidget(lab)
+        self.custom_text = QPlainTextEdit()
+        self.custom_text.setFixedHeight(150)
+        self.custom_text.setPlaceholderText(
+            "পুরো মেসেজটা এখানে লিখুন — একাধিক লাইনও চলবে।")
+        c.addWidget(self.custom_text)
+        row = QHBoxLayout()
+        row.addWidget(make_button("সেভ করুন", self._custom_save, True))
+        row.addStretch()
+        c.addSpacing(6)
+        c.addLayout(row)
+        lay.addWidget(card)
+        self._custom_rows = []
+        self._custom_edit = None
+        self.refresh_custom()
+
+    def refresh_custom(self, select_index=None):
+        store = self.app.custom_store
+        self._custom_rows = store.search(self.custom_search.text())
+        self.custom_list.blockSignals(True)
+        self.custom_list.clear()
+        for _i, entry in self._custom_rows:
+            first = entry["text"].split("\n")[0]
+            if len(first) > 52:
+                first = first[:52] + "…"
+            self.custom_list.addItem(f"{entry['name']}  —  {first}")
+        self.custom_list.blockSignals(False)
+        total = len(store.entries)
+        shown = len(self._custom_rows)
+        self.custom_status.setText(
+            f"মোট {self.app.bn(total)}টি সাজেশন"
+            + (f" · খোঁজায় {self.app.bn(shown)}টি" if shown != total else "")
+            if total else
+            "এখনো কোনো সাজেশন নেই — নিচে নাম ও লেখা দিয়ে সেভ করুন।")
+        if select_index is not None:
+            for row, (i, _e) in enumerate(self._custom_rows):
+                if i == select_index:
+                    self.custom_list.setCurrentRow(row)
+                    return
+
+    def _custom_selected(self, row):
+        if 0 <= row < len(self._custom_rows):
+            index, entry = self._custom_rows[row]
+            self._custom_edit = index
+            self.custom_name.setText(entry["name"])
+            self.custom_text.setPlainText(entry["text"])
+
+    def _custom_new(self):
+        self._custom_edit = None
+        self.custom_list.setCurrentRow(-1)
+        self.custom_name.clear()
+        self.custom_text.clear()
+        self.custom_name.setFocus()
+
+    def _custom_save(self):
+        saved = self.app.custom_save(
+            self._custom_edit, self.custom_name.text(),
+            self.custom_text.toPlainText())
+        if saved is not None:
+            self._custom_edit = saved
+            self.refresh_custom(select_index=saved)
+
+    def _custom_delete(self):
+        row = self.custom_list.currentRow()
+        if 0 <= row < len(self._custom_rows):
+            if self.app.custom_delete(self._custom_rows[row][0]):
+                self._custom_new()
+                self.refresh_custom()
+
+    def _custom_import(self):
+        if self.app.import_custom():
+            self._custom_new()
+            self.refresh_custom()
 
     def _voice(self, lay):
         a = self.app

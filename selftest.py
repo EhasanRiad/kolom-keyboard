@@ -67,6 +67,17 @@ def run_self_test(base=None, out_path=None, import_module=None):
         return ", ".join(sorted(ttfs))
     check("bundled Hind Siliguri fonts", _fonts)
 
+    def _custom_seed():
+        import json
+        path = os.path.join(base, "custom_seed.json")
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        entries = data.get("entries") if isinstance(data, dict) else data
+        if not entries:
+            raise RuntimeError(f"no seed entries in {path}")
+        return f"{len(entries)} seed entries"
+    check("bundled custom_seed.json", _custom_seed)
+
     def _app_version():
         from version import APP_VERSION, GITHUB_REPO
         return f"v{APP_VERSION} repo={GITHUB_REPO}"

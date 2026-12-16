@@ -17,6 +17,7 @@ import threading
 import time
 import webbrowser
 
+import custom
 import polish
 import updater
 import voice
@@ -84,10 +85,17 @@ class KolomQtApp(QObject):
         self.user_words.deferred_save = True
         self.suggester = SuggestionEngine(
             load_words(), user_counts=self.user_words.counts)
+        # আমার নিজের সাজেশন (v2.1.0): first run seeds from the
+        # bundled custom_seed.json into the user file.
+        self.custom_store = custom.CustomSuggestions.load(os.path.join(
+            os.path.dirname(settings_path()), "custom_suggestions.json"))
         self.controller = KeyboardController(
             self.settings["mode"], enabled_modes=self.enabled_modes(),
             suggester=self.suggester,
-            suggestions_enabled=self.settings.get("suggestions_enabled", True))
+            suggestions_enabled=self.settings.get("suggestions_enabled", True),
+            custom_enabled=self.settings.get(
+                "custom_suggestions_enabled", False),
+            custom_store=self.custom_store)
         self.bridge = Bridge()
         self.bridge.event.connect(self._dispatch)
         self.events = Sink(self.bridge)
@@ -370,13 +378,17 @@ class KolomQtApp(QObject):
             self._popup_applied = None
             return
         highlight = max(0, min(highlight, len(words) - 1))
-        ansi = self.controller.mode == "bijoy_ansi"
+        # Custom rows paint in the normal font even in ANSI mode
+        # (names show exactly as saved, not SutonnyMJ glyphs).
+        ansi = (self.controller.mode == "bijoy_ansi"
+                and not self.controller.custom_enabled)
         state = (tuple(words), highlight, ansi)
         if state == self._popup_state and pop.isVisible():
             return
         self._popup_state = state
-        learned = {i for i, w in enumerate(words)
-                   if i > 0 and self.user_words.is_learned(w)}
+        learned = set() if self.controller.custom_enabled else {
+            i for i, w in enumerate(words)
+            if i > 0 and self.user_words.is_learned(w)}
         first = not pop.isVisible()
         pop.set_content(words, highlight, learned, ansi)
         self._place_popup(first)
@@ -776,6 +788,78 @@ class KolomQtApp(QObject):
                 self.hook.enqueue(decision)
             self.show_suggestions([])
 
+    def set_custom_mode(self, on):
+        """আমার নিজের সাজেশন toggle: dictionary rows off, saved
+        suggestions on (or back).  Popup closes either way."""
+        self.settings["custom_suggestions_enabled"] = bool(on)
+        self.save()
+        decision = self.controller.set_custom_enabled(bool(on))
+        if decision.get("jobs") and self.hook is not None:
+            self.hook.enqueue(decision)
+        self.show_suggestions([])
+
+    # -- আমার নিজের সাজেশন CRUD (settings page calls these) -------------
+    def custom_save(self, index, name, text):
+        """Add (index None) or update; returns saved index or None
+        after warning with the reason."""
+        try:
+            if index is None:
+                return self.custom_store.add(name, text)
+            return self.custom_store.update(index, name, text)
+        except ValueError as exc:
+            self.warn(str(exc))
+            return None
+
+    def custom_delete(self, index):
+        entry = self.custom_store.entries[index] \
+            if 0 <= index < len(self.custom_store.entries) else None
+        if entry is None:
+            return False
+        if not self.ask(f"“{entry['name']}” সাজেশনটি মুছে ফেলবেন?"):
+            return False
+        return self.custom_store.delete(index)
+
+    def export_custom(self):
+        path, _ = QFileDialog.getSaveFileName(
+            None, "আমার সাজেশন এক্সপোর্ট", "kolom-custom-suggestions.json",
+            "JSON (*.json)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(custom.export_payload(
+                    self.custom_store.entries, APP_VERSION),
+                    fh, ensure_ascii=False, indent=2)
+            self.info(f"{self.bn(len(self.custom_store.entries))}টি "
+                      "সাজেশন এক্সপোর্ট হয়েছে।\n" + path)
+        except Exception as exc:
+            self.error(detailed_error(
+                "এক্সপোর্ট করা যায়নি।", exc,
+                log_app_error("custom export failed", exc)))
+
+    def import_custom(self):
+        """Merge an exported/seed file: same name updates, new
+        names append.  Returns True if the list changed."""
+        path, _ = QFileDialog.getOpenFileName(
+            None, "আমার সাজেশন ইমপোর্ট", "", "JSON (*.json)")
+        if not path:
+            return False
+        try:
+            with open(path, encoding="utf-8") as fh:
+                entries = custom.parse_import(fh.read())
+        except ValueError as exc:
+            self.error(str(exc))
+            return False
+        except Exception as exc:
+            self.error(detailed_error(
+                "ইমপোর্ট করা যায়নি।", exc,
+                log_app_error("custom import failed", exc)))
+            return False
+        added, updated = self.custom_store.import_entries(entries)
+        self.info(f"ইমপোর্ট হয়েছে: নতুন {self.bn(added)}টি, "
+                  f"হালনাগাদ {self.bn(updated)}টি।")
+        return bool(added or updated)
+
     def set_voice_enabled(self, on):
         self.settings["voice_enabled"] = bool(on)
         self.save()
@@ -825,6 +909,8 @@ class KolomQtApp(QObject):
         self.controller.set_enabled_modes(self.enabled_modes())
         self.controller.set_suggestions_enabled(
             self.settings.get("suggestions_enabled", True))
+        self.controller.set_custom_enabled(
+            self.settings.get("custom_suggestions_enabled", False))
         self.controller.set_mode(self.settings["mode"])
         self.set_theme(self.settings.get("theme", "light"))
         self.on_mode_changed(self.controller.mode, remember=False)

@@ -237,7 +237,11 @@ class SuggestionPopup(FloatingWidget):
             else:
                 p.setFont(ui_font(11.5, i == self.active))
             p.setPen(C("MUTED") if raw else C("INK"))
-            p.drawText(r, Qt.AlignVCenter | Qt.AlignLeft, word)
+            # Long custom-suggestion names elide instead of
+            # spilling out of the card.
+            shown = p.fontMetrics().elidedText(
+                word, Qt.ElideRight, int(r.width()))
+            p.drawText(r, Qt.AlignVCenter | Qt.AlignLeft, shown)
             if i in self.learned:
                 p.setFont(ui_font(8.5, True, "Segoe UI Symbol"))
                 p.setPen(C("GREEN"))

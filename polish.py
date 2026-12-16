@@ -55,6 +55,8 @@ DEFAULT_SETTINGS = {
     "topbar": True, "topbar_x": None, "topbar_y": None,
     "probhat_enabled": False, "phonetic_enabled": False,
     "suggestions_enabled": True, "voice_enabled": True,
+    # v2.1.0 আমার নিজের সাজেশন (custom snippets replace dictionary)
+    "custom_suggestions_enabled": False,
     "auto_update": True, "skipped_version": "",
     "last_update_check": 0,
     # v1.8.0 production polish
@@ -65,6 +67,7 @@ DEFAULT_SETTINGS = {
 
 _BOOL_KEYS = ("indicator", "topbar", "probhat_enabled",
               "phonetic_enabled", "suggestions_enabled",
+              "custom_suggestions_enabled",
               "voice_enabled", "auto_update", "topbar_mini",
               "per_app_mode", "welcome_seen", "crash_restart")
 

@@ -988,3 +988,26 @@ class CompositionEngine:
         else:
             self.reset()  # screen text is right; stop tracking here
         return diff
+
+    def accept_text_exact(self, text, whole_sequence=False):
+        """Replace the current word/sequence with `text` EXACTLY as
+        saved (আমার নিজের সাজেশন, v2.1.0): no trailing space, no
+        ANSI re-encoding, line breaks preserved.  Returns the
+        (backspaces, insert) diff, or None.
+
+        Tracking is dropped afterwards: the inserted message is
+        finished text, not a composition, so Backspace deletes it
+        natively char by char instead of as one giant token, and
+        the next word starts a fresh session."""
+        if whole_sequence:
+            cut = max(self.emitted.rfind(ch) for ch in BOUNDARY_TOKENS)
+            segment = self.emitted[cut + 1:]
+        else:
+            segment, _prefix = self.current_word()
+        if not segment:
+            return None
+        old = self.emitted
+        new = old[:len(old) - len(segment)] + text
+        diff = compute_diff(old, new)
+        self.reset()
+        return diff

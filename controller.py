@@ -27,6 +27,14 @@ A decision is a dict:
                               Symbol sequences (v1.8.1: (ঢ#০), #, পার,)
                               likewise show only rows 1-2 -- raw keys /
                               exact typed sequence -- never nothing.
+                              Custom mode (v2.1.0, আমার নিজের সাজেশন):
+                              dictionary rows OFF; rows 3-5 are the
+                              user's own saved suggestions matching
+                              the typed name.  Arrows only highlight
+                              a custom row (big text is not live-
+                              replaced); Tab/click inserts the full
+                              saved text exactly, no trailing space.
+                              Enter still sends the typed word as-is.
     suggestion_highlight: int highlighted row index (starts at row 2,
                               the typed word).  Arrow Up/Down moves it
                               AND live-replaces the word in the text with
@@ -149,7 +157,8 @@ def _pass():
 
 class KeyboardController:
     def __init__(self, mode="bijoy_unicode", enabled_modes=None,
-                 suggester=None, suggestions_enabled=True):
+                 suggester=None, suggestions_enabled=True,
+                 custom_enabled=False, custom_store=None):
         # enabled_modes=None means all five (library/test default);
         # the app passes main 3 + whichever optional modes are on.
         self.enabled_modes = tuple(
@@ -162,6 +171,14 @@ class KeyboardController:
         self.last_bangla = mode if mode in BANGLA_MODES else "bijoy_unicode"
         self.suggester = suggester
         self.suggestions_enabled = suggestions_enabled
+        # আমার নিজের সাজেশন (v2.1.0): custom_store is a
+        # custom.CustomSuggestions (or anything with
+        # match(typed, raw, limit) -> [{name, text}]).
+        self.custom_enabled = bool(custom_enabled)
+        self.custom_store = custom_store
+        # Entries behind popup rows 3-5 in custom mode, parallel
+        # to current_suggestions[2:]; [] in normal mode.
+        self.current_custom = []
         # Internal rows: [raw English keys, exact typed word,
         # dictionary word, ...] -- Bangla rows stay Unicode;
         # display_suggestions() encodes for ANSI mode.
@@ -217,9 +234,20 @@ class KeyboardController:
 
     def _clear_suggestions(self):
         self.current_suggestions = []
+        self.current_custom = []
         self.suggestion_highlight = 0
         self._suggestions_dismissed = False
         self._sequence_popup = False
+
+    def _custom_rows(self, typed, raw):
+        """(names, entries) for rows 3-5 in custom mode."""
+        if not self.custom_enabled or self.custom_store is None:
+            return [], []
+        try:
+            entries = self.custom_store.match(typed, raw, limit=3)
+        except Exception:
+            entries = []
+        return [e["name"] for e in entries], list(entries)
 
     def _update_suggestions(self):
         """Rebuild the 5-row popup for the word being typed.
@@ -238,19 +266,18 @@ class KeyboardController:
         sequences and pure digits show rows 1-2 only.  The popup
         closes only at a boundary (space/enter/tab), on Esc, or
         when the sequence is backspaced away entirely."""
-        if (not self.suggestions_enabled or self.suggester is None
+        if (not self.suggestions_enabled
+                or (self.suggester is None and not self.custom_enabled)
                 or self.mode == "english" or self._suggestions_dismissed):
-            self.current_suggestions = []
-            self.suggestion_highlight = 0
-            self._sequence_popup = False
+            dismissed = self._suggestions_dismissed
+            self._clear_suggestions()
+            self._suggestions_dismissed = dismissed
             return self.current_suggestions
         seq_rendered, seq_unicode, seq_raw = \
             self.engine.current_sequence()
         if not seq_rendered:
             # Nothing typed in this chunk (start / after boundary).
-            self.current_suggestions = []
-            self.suggestion_highlight = 0
-            self._sequence_popup = False
+            self._clear_suggestions()
             return self.current_suggestions
         segment, prefix = self.engine.current_word()
         # Symbol sequence?  The word segment stops at punctuation,
@@ -265,8 +292,10 @@ class KeyboardController:
                 or (ch.isascii() and ch.isalpha())
                 for ch in seq_unicode):
             self._sequence_popup = True
+            names, self.current_custom = self._custom_rows(
+                seq_unicode, seq_raw)
             self.current_suggestions = [seq_raw or seq_unicode,
-                                        seq_unicode]
+                                        seq_unicode] + names
             self.suggestion_highlight = 1   # typed sequence selected
             return self.current_suggestions
         self._sequence_popup = False
@@ -278,14 +307,14 @@ class KeyboardController:
             if not (raw and raw.isascii() and raw.isdigit()):
                 raw = "".join(str(_BANGLA_DIGITS.index(ch))
                               for ch in prefix)
-            self.current_suggestions = [raw, prefix]
+            names, self.current_custom = self._custom_rows(prefix, raw)
+            self.current_suggestions = [raw, prefix] + names
             self.suggestion_highlight = 1
             return self.current_suggestions
         if not segment:
             # No active typed word (after space/punctuation):
             # nothing to show rows 1-2 for.
-            self.current_suggestions = []
-            self.suggestion_highlight = 0
+            self._clear_suggestions()
             return self.current_suggestions
         # The exact typed word for row 2.  Normally the Unicode
         # prefix; for a lone pending kar/hasant the prefix is
@@ -298,12 +327,22 @@ class KeyboardController:
                 typed = bijoy_to_unicode(segment) or segment
             else:
                 typed = segment
-        words = []
-        if _has_bangla_letter(prefix):
-            words = [w for w in self.suggester.suggest(prefix, limit=3)
-                     if w != prefix]
         raw = self.engine.current_word_raw_keys() or typed
-        self.current_suggestions = [raw, typed] + words[:3]
+        if self.custom_enabled:
+            # Dictionary OFF (Ehasan v2.1.0): rows 3-5 are his own
+            # saved suggestions matching the typed name.  Matching
+            # runs on the typed Bangla AND the raw keys, and also
+            # for a lone kar (typed fallback), so rows 1-2 plus a
+            # match can show from the very first keystroke.
+            names, self.current_custom = self._custom_rows(typed, raw)
+            self.current_suggestions = [raw, typed] + names
+        else:
+            self.current_custom = []
+            words = []
+            if _has_bangla_letter(prefix):
+                words = [w for w in self.suggester.suggest(prefix, limit=3)
+                         if w != prefix]
+            self.current_suggestions = [raw, typed] + words[:3]
         self.suggestion_highlight = 1   # typed word selected
         return self.current_suggestions
 
@@ -315,8 +354,12 @@ class KeyboardController:
         ANSI-encoded in Bijoy ANSI mode."""
         if not self.current_suggestions:
             return []
-        if self._digit_popup or self._sequence_popup \
+        if self.custom_enabled or self._digit_popup \
+                or self._sequence_popup \
                 or len(self.current_suggestions) == 2:
+            # Custom mode rows show exactly as saved (names may be
+            # English/mixed; ANSI-encoding them would corrupt the
+            # name, and the inserted text is exact anyway).
             # Any 2-row popup (digits, symbol sequence, or a word
             # with no dictionary match): row 2 must SHOW the
             # Bangla text even in ANSI mode -- encoding (ঢ#০)
@@ -365,6 +408,17 @@ class KeyboardController:
         if not (0 <= index < len(self.current_suggestions)):
             return None
         self.suggestion_highlight = index
+        if self._custom_entry(index) is not None:
+            # Custom row: highlight only.  Live-replacing the
+            # typed word with a whole saved message on every
+            # arrow press would thrash the document (and a chat
+            # box); Tab/click inserts it.  Any row-1 preview on
+            # screen is restored to the typed word first.
+            jobs = []
+            diff = self.engine.restore_preview()
+            if diff and diff != (0, ""):
+                jobs.append(_diff_job(diff))
+            return self._decision(True, jobs)
         word = self.current_suggestions[index]
         diff = self.engine.preview_word(
             word, literal=(index == 0),
@@ -381,6 +435,27 @@ class KeyboardController:
             jobs.append(_diff_job(diff))
         self._clear_suggestions()
         self._suggestions_dismissed = True
+        return self._decision(True, jobs)
+
+    def _custom_entry(self, index):
+        """Saved entry behind popup row `index`, else None."""
+        if self.custom_enabled and index >= 2:
+            at = index - 2
+            if 0 <= at < len(self.current_custom):
+                return self.current_custom[at]
+        return None
+
+    def set_custom_enabled(self, enabled):
+        """Settings toggle for আমার নিজের সাজেশন.  Switching
+        either way closes the popup (restoring any preview) so
+        the next keystroke rebuilds rows in the new mode;
+        returns a decision to enqueue (may be empty)."""
+        self.custom_enabled = bool(enabled)
+        jobs = []
+        diff = self.engine.restore_preview()
+        if diff and diff != (0, ""):
+            jobs.append(_diff_job(diff))
+        self._clear_suggestions()
         return self._decision(True, jobs)
 
     def set_suggestions_enabled(self, enabled):
@@ -404,6 +479,29 @@ class KeyboardController:
             index = self.suggestion_highlight
         if not (0 <= index < len(self.current_suggestions)):
             return None
+        entry = self._custom_entry(index)
+        if entry is not None:
+            # Insert the full saved text exactly (multiline
+            # preserved, no forced trailing space -- a saved
+            # message is finished text, and an extra space in a
+            # chat box is the user's to add).  Newlines go as
+            # Shift+Enter jobs so a chat app does not SEND the
+            # message line by line.
+            jobs = []
+            if self.engine.preview_active:
+                diff = self.engine.restore_preview()
+                if diff and diff != (0, ""):
+                    jobs.append(_diff_job(diff))
+            diff = self.engine.accept_text_exact(
+                entry["text"], whole_sequence=self._sequence_popup)
+            self._clear_suggestions()
+            if diff is None:
+                return None
+            jobs.append(_exact_text_job(diff))
+            return {"suppress": True, "jobs": jobs, "mode": None,
+                    "suggestions": [], "suggestion_highlight": 0,
+                    "committed": None,
+                    "voice_toggle": False, "voice_cancel": False}
         # Row 1 is the raw English keystrokes; selecting it
         # inserts that English text (Ehasan: "প্রথম ইংলিশ
         # সাজেশন সিলেক্ট করলে ইংলিশই দেখাবে").
@@ -558,4 +656,21 @@ def _diff_job(diff):
             text.append(ch)
     if text:
         jobs.append(("text", "".join(text)))
+    return ("sequence", jobs)
+
+
+def _exact_text_job(diff):
+    """Diff for a saved custom message: like _diff_job, but line
+    breaks are Shift+Enter, never plain Enter -- in a chat box a
+    plain Enter would send the message line by line instead of
+    inserting it.  Tabs stay literal text."""
+    backspaces, insert = diff
+    jobs = []
+    if backspaces:
+        jobs.append(("backspace", backspaces))
+    for i, line in enumerate(insert.split("\n")):
+        if i:
+            jobs.append(("shift_enter", None))
+        if line:
+            jobs.append(("text", line))
     return ("sequence", jobs)
