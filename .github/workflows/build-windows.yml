@@ -32,7 +32,7 @@ jobs:
           --collect-all sounddevice --collect-binaries sounddevice
           --collect-data sounddevice --hidden-import sounddevice
           --collect-data certifi --hidden-import certifi
-          --hidden-import numpy --hidden-import app_qt --hidden-import app
+          --hidden-import numpy --hidden-import app_qt --hidden-import app --hidden-import fast_insert
           --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick
           --exclude-module PySide6.QtQuickWidgets --exclude-module PySide6.QtNetwork
           --exclude-module PySide6.QtOpenGL --exclude-module PySide6.QtOpenGLWidgets
@@ -191,7 +191,17 @@ jobs:
 
           **ডাউনলোড:** নিচের ``KolomKeyboard-Setup.exe`` ইনস্টল করুন।
 
-          নতুন v2.1.0 — আমার নিজের সাজেশন:
+          নতুন v2.1.1 — সেভ করা মেসেজ এক মুহূর্তে বসে:
+          - আগে বড় মেসেজ অক্ষরে অক্ষরে বসত, অনেক সময় লাগত।
+            এখন ক্লিপবোর্ডে রেখে একবারে পেস্ট হয় (আগের
+            ক্লিপবোর্ড পরে ফেরত আসে), ফরম্যাট ও লাইন ভাঙা
+            হুবহু থাকে, চ্যাটে সেন্ড হয়ে যায় না।
+          - সেভ করা মেসেজ এখন শুধু Mine-এর ১৪২টি, আসল
+            ফরম্যাটিংসহ (আগে লাইন ভাঙা চাপা পড়েছিল, Admin
+            মেসেজও ছিল)। v2.1.0 থেকে আপডেট দিলে পুরোনো
+            তালিকা নিজে বদলে যাবে; নিজে যোগ/সম্পাদনা করা
+            সাজেশন থাকবে।
+          আগের v2.1.0 — আমার নিজের সাজেশন:
           - সেটিংসে নতুন পাতা "আমার সাজেশন": ছোট নামের আন্ডারে
             বড় সেভ করা মেসেজ রাখুন (যোগ/সম্পাদনা/মোছা, খোঁজা,
             ইমপোর্ট/এক্সপোর্ট)। চালু করলে অভিধানের সাজেশন বন্ধ
