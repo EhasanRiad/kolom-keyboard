@@ -26,7 +26,7 @@ jobs:
       - name: Build KolomKeyboard.exe (onefile, windowed)
         run: >
           pyinstaller --onefile --windowed --name KolomKeyboard
-          --icon kolom.ico --add-data "kolom.ico;." --add-data "words_bn.txt;." --add-data "fonts;fonts"
+          --icon kolom.ico --add-data "kolom.ico;." --add-data "words_bn.txt;." --add-data "custom_seed.json;." --add-data "fonts;fonts"
           --collect-all sherpa_onnx --collect-binaries sherpa_onnx
           --collect-data sherpa_onnx --hidden-import sherpa_onnx
           --collect-all sounddevice --collect-binaries sounddevice
@@ -191,7 +191,22 @@ jobs:
 
           **ডাউনলোড:** নিচের ``KolomKeyboard-Setup.exe`` ইনস্টল করুন।
 
-          নতুন v1.8.1 — চিহ্নসহ লেখায়ও সাজেশন:
+          নতুন v2.1.0 — আমার নিজের সাজেশন:
+          - সেটিংসে নতুন পাতা "আমার সাজেশন": ছোট নামের আন্ডারে
+            বড় সেভ করা মেসেজ রাখুন (যোগ/সম্পাদনা/মোছা, খোঁজা,
+            ইমপোর্ট/এক্সপোর্ট)। চালু করলে অভিধানের সাজেশন বন্ধ
+            থাকবে — পপআপে ১. টাইপ করা ইংরেজি কী, ২. লেখা
+            শব্দ (সিলেক্ট করা), তারপর নাম মিলিয়ে আপনার
+            সাজেশন। ↑↓ শুধু হাইলাইট সরাবে, Tab/ক্লিকে সেভ করা
+            পুরো লেখা হুবহু বসবে (একাধিক লাইনসহ, বাড়তি স্পেস
+            ছাড়া; লাইন ভাঙবে Shift+Enter-এ, তাই চ্যাটে মেসেজ
+            লাইন ধরে সেন্ড হয়ে যাবে না)। Enter আগের মতোই সেন্ড।
+          - সাজেশন জমা থাকে
+            %APPDATA%\KolomKeyboard\custom_suggestions.json-এ;
+            প্রথমবার বান্ডল করা উদাহরণ দিয়ে শুরু হবে।
+          আগের v2.0.1/v2.0.0 — নতুন Qt UI, ভয়েস কমান্ডের
+          নানা বানানেও দাঁড়ি/প্রশ্ন চিহ্ন বসে।
+          আগের v1.8.1 — চিহ্নসহ লেখায়ও সাজেশন:
           - (ঢ#০) জাতীয় লেখায় আগে সাজেশন আসত না, ঠিক হয়েছে।
             এখন শুধু চিহ্ন (#), শব্দ+চিহ্ন (পার,), সংখ্যা+চিহ্ন
             (১.৫, +৮৮০) — যা-ই লিখুন, ১ নম্বরে টাইপ করা
