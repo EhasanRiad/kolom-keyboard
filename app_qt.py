@@ -518,6 +518,13 @@ class KolomQtApp(QObject):
         self.controller.set_mode(mode)
         self.on_mode_changed(mode)
 
+    def cycle_mode(self):
+        # Toolbar mode-label click (v2.1.2): next enabled mode.
+        self._hide_menus()
+        mode = self.controller.cycle_mode()
+        if mode:
+            self.on_mode_changed(mode)
+
     def set_optional(self, key, on):
         self.settings[key] = bool(on)
         self.save()
@@ -555,6 +562,7 @@ class KolomQtApp(QObject):
         if self.topbar is None:
             tb = qt_ui.TopBar(mini=bool(self.settings.get("topbar_mini", False)))
             tb.dropdown.connect(self.toggle_dropdown)
+            tb.cycle_mode.connect(self.cycle_mode)
             tb.action.connect(self._topbar_action)
             tb.context.connect(self.show_context_menu)
             tb.moved.connect(self._topbar_moved)

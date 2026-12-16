@@ -370,7 +370,8 @@ class MenuPopup(FloatingWidget):
 # Top bar
 # ---------------------------------------------------------------------------
 class TopBar(FloatingWidget):
-    dropdown = Signal()
+    dropdown = Signal()       # small tray/list icon -> mode list
+    cycle_mode = Signal()     # mode label click -> next mode (v2.1.2)
     action = Signal(str)          # converter / chart / settings / voice / hide
     context = Signal(object)      # global QPoint
     moved = Signal()
@@ -405,9 +406,25 @@ class TopBar(FloatingWidget):
         self.mode_btn.setFlat(True)
         self.mode_btn.setCursor(Qt.PointingHandCursor)
         self.mode_btn.setFocusPolicy(Qt.NoFocus)
-        self.mode_btn.clicked.connect(self.dropdown)
+        self.mode_btn.setToolTip("ক্লিক করলে পরের মোড")
+        # Click (not drag) on the mode label cycles to the next
+        # mode; dragging from it still moves the bar -- handled
+        # in eventFilter below, so no clicked() connection here.
         lay.addSpacing(2)
         lay.addWidget(self.mode_btn)
+        # Small tray-like list icon: opens the mode dropdown
+        # (all enabled modes, current ticked).
+        self.tray_btn = QToolButton()
+        self.tray_btn.setText("\uE8FD" if icon_family() else "▾")
+        self.tray_btn.setToolTip("মোড বাছাই")
+        self.tray_btn.setCursor(Qt.PointingHandCursor)
+        self.tray_btn.setFocusPolicy(Qt.NoFocus)
+        self.tray_btn.setFixedSize(22, 28)
+        lay.addWidget(self.tray_btn)
+        self._press = None        # (widget, global pos, bar pos)
+        self._press_dragged = False
+        self.mode_btn.installEventFilter(self)
+        self.tray_btn.installEventFilter(self)
         self.keycap = QLabel("F12")
         self.keycap.setAlignment(Qt.AlignCenter)
         lay.addSpacing(4)
@@ -510,6 +527,41 @@ class TopBar(FloatingWidget):
                   border=C("BAR_BORDER"), shadow_strength=0.9)
 
     # drag / menus -----------------------------------------------------
+    def eventFilter(self, obj, event):
+        # Mode label / tray icon: a plain click acts (cycle /
+        # dropdown); press-and-move drags the whole bar instead,
+        # so the bar stays draggable from anywhere (v2.1.2).
+        from PySide6.QtCore import QEvent
+        if obj in (getattr(self, "mode_btn", None),
+                   getattr(self, "tray_btn", None)):
+            if event.type() == QEvent.MouseButtonPress \
+                    and event.button() == Qt.LeftButton:
+                self._press = (obj,
+                               event.globalPosition().toPoint(),
+                               self.pos())
+                self._press_dragged = False
+                return True
+            if event.type() == QEvent.MouseMove and self._press:
+                delta = event.globalPosition().toPoint() - self._press[1]
+                if self._press_dragged or delta.manhattanLength() > 4:
+                    self._press_dragged = True
+                    self.move(self._press[2] + delta)
+                return True
+            if event.type() == QEvent.MouseButtonRelease \
+                    and event.button() == Qt.LeftButton and self._press:
+                obj0, _pos, _bar = self._press
+                dragged = self._press_dragged
+                self._press = None
+                self._press_dragged = False
+                if dragged:
+                    self.moved.emit()
+                elif obj0 is self.mode_btn:
+                    self.cycle_mode.emit()
+                else:
+                    self.dropdown.emit()
+                return True
+        return super().eventFilter(obj, event)
+
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
             self._drag = e.globalPosition().toPoint() - self.pos()

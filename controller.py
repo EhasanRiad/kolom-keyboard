@@ -46,6 +46,7 @@ A decision is a dict:
 """
 
 from engine import CompositionEngine, MODES, BANGLA_MODES
+import custom as _custom
 
 # Virtual-key codes (Windows values, plain ints so this stays portable)
 VK_BACK = 0x08
@@ -179,6 +180,9 @@ class KeyboardController:
         # Entries behind popup rows 3-5 in custom mode, parallel
         # to current_suggestions[2:]; [] in normal mode.
         self.current_custom = []
+        # (amount, replace_chars) while the popup is a price-
+        # override row set ("প্রাইস ২৮০০", v2.1.2), else None.
+        self._custom_price = None
         # Internal rows: [raw English keys, exact typed word,
         # dictionary word, ...] -- Bangla rows stay Unicode;
         # display_suggestions() encodes for ANSI mode.
@@ -213,6 +217,16 @@ class KeyboardController:
             return self.set_mode("bijoy_unicode")
         return None
 
+    def cycle_mode(self):
+        """Next enabled mode in order (toolbar mode-label click,
+        v2.1.2): English -> Bijoy Unicode -> Bijoy ANSI ->
+        Probhat/Phonetic when enabled -> wrap to English."""
+        modes = self.enabled_modes
+        if self.mode not in modes:
+            return self.set_mode(modes[0])
+        return self.set_mode(modes[(modes.index(self.mode) + 1)
+                                   % len(modes)])
+
     def toggle(self):
         target = self.last_bangla
         if target not in self.enabled_modes:
@@ -235,6 +249,7 @@ class KeyboardController:
     def _clear_suggestions(self):
         self.current_suggestions = []
         self.current_custom = []
+        self._custom_price = None
         self.suggestion_highlight = 0
         self._suggestions_dismissed = False
         self._sequence_popup = False
@@ -248,6 +263,76 @@ class KeyboardController:
         except Exception:
             entries = []
         return [e["name"] for e in entries], list(entries)
+
+    def _price_rows(self, seq_rendered, seq_unicode, seq_raw):
+        """Price-override popup rows, or None.
+
+        Typed "<saved name> <amount>" (প্রাইস ২৮০০ / প্রাইস 2800):
+        the current chunk is the amount and the word before the
+        space names a saved entry that contains a product price.
+        Rows: raw amount, Bangla amount, then the matching saved
+        messages hinted with the new price; the first saved row
+        is highlighted so Tab inserts it with the price swapped.
+        No amount typed -> normal custom matching (default
+        template price stays)."""
+        if not self.custom_enabled or self.custom_store is None:
+            return None
+        amount = _custom.parse_amount(seq_unicode)
+        if amount is None:
+            return None
+        emitted = self.engine.emitted
+        if not emitted.endswith(seq_rendered):
+            return None
+        before = emitted[:-len(seq_rendered)]
+        if not before.endswith(" "):
+            return None
+        before = before[:-1]
+        entries = getattr(self.custom_store, "entries", None) or []
+        priced = [e for e in entries if _custom.has_price(e["text"])]
+        if not priced:
+            return None
+
+        def rendered(name):
+            if self.mode == "bijoy_ansi":
+                from converter import unicode_to_bijoy
+                return unicode_to_bijoy(name)
+            return name
+
+        exact, prefix = [], []
+        for entry in priced:
+            name = entry["name"]
+            rend = rendered(name)
+            if before == rend or before.endswith(" " + rend):
+                exact.append((entry, len(rend)))
+        if not exact:
+            # Typed name is a prefix of the saved name
+            # ("সামার ১২০০" -> সামার ফুড): the typed chunk before
+            # the space is the last word(s) of `before`.
+            typed = before.rsplit(" ", 1)[-1] if " " in before else before
+            if self.mode == "bijoy_ansi":
+                from converter import bijoy_to_unicode
+                typed_unicode = bijoy_to_unicode(typed)
+            else:
+                typed_unicode = typed
+            if len(typed_unicode) >= 2:
+                for entry in priced:
+                    if entry["name"].startswith(typed_unicode) \
+                            and entry["name"] != typed_unicode:
+                        prefix.append((entry, len(typed)))
+        found = exact or prefix
+        if not found:
+            return None
+        found = found[:3]
+        bangla = _custom.to_bangla_digits(amount)
+        self.current_custom = [
+            dict(entry, _price_amount=amount) for entry, _n in found]
+        self._custom_price = (
+            amount, found[0][1] + 1 + len(seq_rendered))
+        self.current_suggestions = [seq_raw or seq_unicode, bangla] + [
+            f"{entry['name']} — {bangla} টাকা" for entry, _n in found]
+        self.suggestion_highlight = 2
+        self._sequence_popup = False
+        return self.current_suggestions
 
     def _update_suggestions(self):
         """Rebuild the 5-row popup for the word being typed.
@@ -279,6 +364,9 @@ class KeyboardController:
             # Nothing typed in this chunk (start / after boundary).
             self._clear_suggestions()
             return self.current_suggestions
+        if self._price_rows(seq_rendered, seq_unicode, seq_raw):
+            return self.current_suggestions
+        self._custom_price = None
         segment, prefix = self.engine.current_word()
         # Symbol sequence?  The word segment stops at punctuation,
         # so any chunk whose segment is shorter than the whole
@@ -492,8 +580,16 @@ class KeyboardController:
                 diff = self.engine.restore_preview()
                 if diff and diff != (0, ""):
                     jobs.append(_diff_job(diff))
+            text = entry["text"]
+            replace_chars = None
+            if entry.get("_price_amount") is not None \
+                    and self._custom_price is not None:
+                text = _custom.apply_price_override(
+                    text, entry["_price_amount"])
+                replace_chars = self._custom_price[1]
             diff = self.engine.accept_text_exact(
-                entry["text"], whole_sequence=self._sequence_popup)
+                text, whole_sequence=self._sequence_popup,
+                replace_chars=replace_chars)
             self._clear_suggestions()
             if diff is None:
                 return None

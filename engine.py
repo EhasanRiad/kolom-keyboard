@@ -989,7 +989,8 @@ class CompositionEngine:
             self.reset()  # screen text is right; stop tracking here
         return diff
 
-    def accept_text_exact(self, text, whole_sequence=False):
+    def accept_text_exact(self, text, whole_sequence=False,
+                          replace_chars=None):
         """Replace the current word/sequence with `text` EXACTLY as
         saved (আমার নিজের সাজেশন, v2.1.0): no trailing space, no
         ANSI re-encoding, line breaks preserved.  Returns the
@@ -999,7 +1000,11 @@ class CompositionEngine:
         finished text, not a composition, so Backspace deletes it
         natively char by char instead of as one giant token, and
         the next word starts a fresh session."""
-        if whole_sequence:
+        if replace_chars:
+            # Explicit span (v2.1.2 price override: the typed
+            # "প্রাইস ২৮০০" name+space+amount all go away).
+            segment = self.emitted[-replace_chars:]
+        elif whole_sequence:
             cut = max(self.emitted.rfind(ch) for ch in BOUNDARY_TOKENS)
             segment = self.emitted[cut + 1:]
         else:

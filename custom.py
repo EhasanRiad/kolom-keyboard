@@ -30,6 +30,7 @@ Import also accepts a bare list of {name, text} objects and a plain
 
 import hashlib
 import json
+import re
 import os
 import sys
 
@@ -330,6 +331,67 @@ def parse_import(text):
         raise ValueError("ফাইলে কোনো সাজেশন পাওয়া যায়নি। "
                          "প্রতিটিতে name ও text থাকতে হবে।")
     return entries
+
+
+# -- price override (v2.1.2) ---------------------------------------------
+# Typing "প্রাইস ২৮০০" inserts the saved প্রাইস message with ২৮০০ in
+# place of the template's product price.  Only the amount that
+# belongs to a price keyword is replaced: delivery charges
+# (ডেলিভারি চার্জ ... ৭০/-), quantities (৩০ মিলি) and coupon amounts
+# (৫০০ টাকা কুপন) never match, because the amount must follow a
+# প্রাইস/প্রাইজ/মূল্য/দাম keyword and carry টাকা or /- itself.
+_BN_DIGITS = "০১২৩৪৫৬৭৮৯"
+_AMOUNT = r"[০-৯0-9][০-৯0-9,]*"
+_PRICE_RE = re.compile(
+    r"(?:প্রাইস|প্রাইজ|মূল্য|দাম|price|rate)"
+    r"(?:[^\n০-৯0-9]{0,12}|\s*" + _AMOUNT + r"\s*(?:মিলি|ml|গ্রাম|কেজি|পিস|টি)\s*)"
+    r"[:\-–=]?\s*(" + _AMOUNT + r")\s*(?:/-|টাকা|৳|tk\b|taka\b)",
+    re.IGNORECASE)
+
+
+def to_bangla_digits(value):
+    """2800 / '২,৮০০' -> '২৮০০' (plain Bangla digits, no commas)."""
+    digits = "".join(
+        str(_BN_DIGITS.index(ch)) if ch in _BN_DIGITS else ch
+        for ch in str(value) if ch in _BN_DIGITS or ch.isdigit())
+    return digits.translate(str.maketrans("0123456789", _BN_DIGITS))
+
+
+def parse_amount(text):
+    """Typed amount ('২৮০০', '2800', '২,৮০০') -> int, else None."""
+    raw = str(text or "").strip().replace(",", "")
+    if not raw or any(ch not in _BN_DIGITS + "0123456789" for ch in raw):
+        return None
+    digits = "".join(str(_BN_DIGITS.index(ch)) if ch in _BN_DIGITS
+                     else ch for ch in raw)
+    value = int(digits)
+    return value if 0 < value < 10000000 else None
+
+
+def find_price(text):
+    """(start, end, amount_str) of the template's product price,
+    or None when the saved text has no price pattern."""
+    m = _PRICE_RE.search(str(text or ""))
+    if not m:
+        return None
+    return m.start(1), m.end(1), m.group(1)
+
+
+def has_price(text):
+    return find_price(text) is not None
+
+
+def apply_price_override(text, amount):
+    """Template text with ONLY the product price replaced by
+    `amount` in Bangla digits.  No price pattern / no amount ->
+    the text unchanged (default template)."""
+    if amount is None:
+        return text
+    found = find_price(text)
+    if not found:
+        return text
+    start, end, _old = found
+    return text[:start] + to_bangla_digits(amount) + text[end:]
 
 
 class CustomSuggestions:
