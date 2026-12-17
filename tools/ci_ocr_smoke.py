@@ -1,9 +1,12 @@
-"""CI smoke (Windows): Windows.Media.Ocr path must not crash.
+"""CI smoke (Windows): BUNDLED Tesseract must read a phone number.
 
-Generates an image with a phone number, OCRs it through
-phone_ocr.ocr_image_file and prints what came back.  OCR
-accuracy/language packs vary on runners, so a missing number
-only warns; an exception fails.
+v2.1.4 relied on Windows.Media.Ocr, which read nothing on the
+runner (and on the user's PC) — warning-only smoke let that
+ship.  Now the build stages Tesseract into tesseract-bundle/
+(KOLOM_TESSERACT_DIR) and this smoke FAILS the build unless the
+bundled engine extracts the exact number from a generated
+image, including a white-on-dark variant like real order
+screenshots.
 """
 
 import os
@@ -15,23 +18,44 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 
 import phone_ocr
 
+PHONE = "01823881186"
+
+
+def make_image(path, dark):
+    from PIL import Image, ImageDraw, ImageFont
+    bg, fg = ("#0a1620", "white") if dark else ("white", "black")
+    img = Image.new("RGB", (1200, 400), bg)
+    draw = ImageDraw.Draw(img)
+    try:
+        font = ImageFont.truetype("arial.ttf", 64)
+    except Exception:
+        font = ImageFont.load_default()
+    draw.text((60, 60), "Thanks for your order", fill=fg, font=font)
+    draw.text((60, 180), f"Phone: {PHONE}", fill=fg, font=font)
+    img.save(path)
+
 
 def main():
-    from PIL import Image, ImageDraw
-    img = Image.new("RGB", (900, 220), "white")
-    draw = ImageDraw.Draw(img)
-    draw.text((30, 80), "Phone: 01823881186", fill="black")
-    path = os.path.join(tempfile.mkdtemp(), "phone.png")
-    img = img.resize((1800, 440))
-    img.save(path)
-    text = phone_ocr.ocr_image_file(path)
-    print("OCR text:", repr(text))
-    phone = phone_ocr.extract_phone(text)
-    print("extracted:", phone)
-    if phone != "01823881186":
-        print("WARNING: OCR did not read the number on this runner "
-              "(language pack / accuracy) — path did not crash")
-    return 0
+    found = phone_ocr.find_tesseract()
+    print("bundled tesseract:", found)
+    if not found:
+        print("FAIL: bundled Tesseract not found "
+              "(KOLOM_TESSERACT_DIR / tesseract-bundle)")
+        return 1
+    ok = True
+    for dark in (False, True):
+        path = os.path.join(tempfile.mkdtemp(),
+                            f"phone-{'dark' if dark else 'light'}.png")
+        make_image(path, dark)
+        text = phone_ocr.ocr_with_tesseract(path)
+        phone = phone_ocr.extract_phone(text)
+        print(f"dark={dark} OCR text:", repr(text))
+        print(f"dark={dark} extracted:", phone)
+        if phone != PHONE:
+            print(f"FAIL: bundled Tesseract did not read {PHONE} "
+                  f"from {'dark' if dark else 'light'} image")
+            ok = False
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
