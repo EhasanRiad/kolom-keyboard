@@ -20,6 +20,7 @@ import webbrowser
 import custom
 import phone_ocr
 import polish
+import status_bridge
 import updater
 import voice
 import winutil
@@ -112,6 +113,10 @@ class KolomQtApp(QObject):
         self._phone_gate = phone_ocr.ClipboardImageGate()
         self._phone_auto = phone_ocr.AutoCopyCoordinator()
         self._phone_writing = False   # own auto-copy write guard
+        # v2.1.7 status script bridge (localhost) + copied-text gate
+        self._text_gate = status_bridge.ClipboardTextGate()
+        self._bridge = status_bridge.StatusBridgeServer(
+            log=self._bridge_log)
         self.popup = None
         self._popup_state = None
         self._popup_anchor = None
@@ -208,6 +213,8 @@ class KolomQtApp(QObject):
                 self._clipboard_changed)
         except Exception:
             pass
+        if self.settings.get("status_bridge_enabled", True):
+            self._bridge.start()
         QTimer.singleShot(20000, self._auto_update_tick)
         self._upd_timer.start()
         if self.settings.get("topbar", True):
@@ -222,6 +229,7 @@ class KolomQtApp(QObject):
         for fn in (lambda: save_settings(self.settings),
                    self.user_words.flush,
                    self.voice_engine.cancel,
+                   self._bridge.stop,
                    lambda: self.hook and self.hook.stop(),
                    lambda: self.tray and self.tray.stop()):
             try:
@@ -322,7 +330,8 @@ class KolomQtApp(QObject):
         elif kind == "commit":
             self.user_words.learn(payload)
         elif kind == "phone_found":
-            self._phone_found(payload)
+            phone, order_id = payload
+            self._phone_found(phone, order_id)
         elif kind == "mouse_click":
             self._on_mouse_click(*payload)
         elif kind == "open":
@@ -817,61 +826,107 @@ class KolomQtApp(QObject):
         if not on:
             self._hide_phone_button()
 
+    # -- স্ট্যাটাস স্ক্রিপ্ট সংযোগ (v2.1.7 localhost bridge) --------
+    def _bridge_log(self, message):
+        try:
+            folder = os.path.dirname(settings_path())
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            with open(os.path.join(folder, "status_bridge.log"), "a",
+                      encoding="utf-8") as fh:
+                fh.write(f"{stamp} {message}\n")
+        except Exception:
+            pass
+
+    def set_status_bridge(self, on):
+        self.settings["status_bridge_enabled"] = bool(on)
+        self.save()
+        if on:
+            self._bridge.start()
+        else:
+            self._bridge.stop()
+
+    def _publish_phone(self, phone, order_id, source):
+        if self.settings.get("status_bridge_enabled", True):
+            self._bridge.publish(phone, order_id=order_id,
+                                 source=source)
+
     def _clipboard_changed(self):
         # Own auto-copy write: never retrigger OCR (loop guard).
         if self._phone_writing:
             return
-        if self.settings.get("phone_ocr_enabled", True):
+        if self.settings.get("phone_ocr_enabled", True) or \
+                self.settings.get("status_bridge_enabled", True):
             self._clip_timer.start()
 
     def _clipboard_check(self):
         """New clipboard image -> OCR off-thread -> auto-copy.
-        Own writes (fast-paste text / auto-copied number) are
-        text, never images; fast-paste restore only fires while
-        its own text is still on the clipboard, so an auto-copied
-        number is never clobbered by it."""
-        if not self.settings.get("phone_ocr_enabled", True):
-            return
+        New clipboard TEXT with a phone (v2.1.7, bridge on) ->
+        publish for the status script + popup, clipboard NOT
+        overwritten.  Own writes (fast-paste saved message /
+        auto-copied number) are ignored by the text gate;
+        fast-paste restore only fires while its own text is
+        still on the clipboard, so an auto-copied number is
+        never clobbered by it."""
         try:
             mime = self.qapp.clipboard().mimeData()
-            if mime is None or not mime.hasImage():
-                self._phone_gate.note_non_image()
-                return
-            image = self.qapp.clipboard().image()
-            if image is None or image.isNull():
-                return
-            buf = QBuffer()
-            buf.open(QIODevice.WriteOnly)
-            image.save(buf, "PNG")
-            png = bytes(buf.data())
-            buf.close()
         except Exception:
             return
-        if not self._phone_gate.accept(png):
+        if mime is not None and mime.hasImage():
+            self._text_gate.note_other()
+            if not self.settings.get("phone_ocr_enabled", True):
+                return
+            try:
+                image = self.qapp.clipboard().image()
+                if image is None or image.isNull():
+                    return
+                buf = QBuffer()
+                buf.open(QIODevice.WriteOnly)
+                image.save(buf, "PNG")
+                png = bytes(buf.data())
+                buf.close()
+            except Exception:
+                return
+            if not self._phone_gate.accept(png):
+                return
+            if self._phone_auto.begin(png):
+                self._start_phone_ocr(png)
+            # else: queued — copying another image mid-OCR updates it
             return
-        if self._phone_auto.begin(png):
-            self._start_phone_ocr(png)
-        # else: queued — copying another image mid-OCR updates it
+        # text (or other) clipboard content
+        self._phone_gate.note_non_image()
+        if not self.settings.get("status_bridge_enabled", True):
+            return
+        try:
+            text = self.qapp.clipboard().text()
+        except Exception:
+            return
+        ignore = {e.get("text") for e in self.custom_store.entries}
+        if self._phone_auto.is_own_write(text):
+            ignore.add(text)
+        phone = self._text_gate.accept(text, ignore=ignore)
+        if phone:
+            self._text_phone_found(
+                phone, phone_ocr.extract_order_id(text))
 
     def _start_phone_ocr(self, png):
         def work():
-            phone = None
+            phone, order_id = None, None
             try:
-                phone = phone_ocr.phone_from_png(png)
+                phone, order_id = phone_ocr.details_from_png(png)
             except Exception:
-                phone = None
+                phone, order_id = None, None
             pending = self._phone_auto.finish()
             if phone:
-                self.events.put(("phone_found", phone))
+                self.events.put(("phone_found", (phone, order_id)))
             if pending:
                 self._start_phone_ocr(pending)
 
         threading.Thread(target=work, daemon=True,
                          name="kolom-phone-ocr").start()
 
-    def _phone_found(self, phone):
-        """Number found: copy it NOW (no second click), then show
-        the confirmation popup with the number."""
+    def _phone_found(self, phone, order_id=None):
+        """Number found in screenshot: copy it NOW (no second
+        click), publish for the status script, show popup."""
         if not phone or not self.settings.get("phone_ocr_enabled", True):
             return
         self._phone_auto.note_own_write(phone)
@@ -885,14 +940,41 @@ class KolomQtApp(QObject):
             # the guard next tick either way.
             QTimer.singleShot(
                 0, lambda: setattr(self, "_phone_writing", False))
-        self._show_phone_popup(phone)
+        self._publish_phone(phone, order_id, "image")
+        self._show_phone_popup(phone, order_id, "image")
 
-    def _show_phone_popup(self, phone):
+    def _text_phone_found(self, phone, order_id=None):
+        """Number in copied text: publish + popup, but never
+        overwrite the text the user just copied."""
+        if not phone:
+            return
+        self._publish_phone(phone, order_id, "text")
+        self._show_phone_popup(phone, order_id, "text")
+
+    def _copy_order_id(self, order_id):
+        """Popup order-ID row clicked: copy it, card stays."""
+        if not order_id:
+            return
+        self._phone_writing = True
+        try:
+            self.qapp.clipboard().setText(order_id)
+        except Exception:
+            return
+        finally:
+            QTimer.singleShot(
+                0, lambda: setattr(self, "_phone_writing", False))
+        if self.phone_button is not None:
+            self.phone_button.mark_order_copied()
+        self._phone_hide_timer.start(3500)
+
+    def _show_phone_popup(self, phone, order_id=None, source="image"):
         if self.phone_button is None:
             self.phone_button = qt_ui.PhoneCopiedPopup()
             self.phone_button.clicked.connect(self._hide_phone_button)
+            self.phone_button.order_clicked.connect(
+                self._copy_order_id)
         btn = self.phone_button
-        btn.set_phone(phone)
+        btn.set_phone(phone, order_id, source)
         # Bottom-right of the cursor's screen, above the taskbar —
         # visible but never covering the chat being read.
         screen = self.qapp.screenAt(QCursor.pos()) \

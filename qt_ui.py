@@ -723,14 +723,23 @@ class PhoneCopiedPopup(FloatingWidget):
     """v2.1.6: screenshot copied -> number auto-copied -> this
     card confirms it.  Design B সাদা খাতা: warm paper card,
     deep-green phone medallion, red dot, big number.
-    Click dismisses; never steals focus."""
+    v2.1.7: an order ID row under the number (click copies the
+    order ID, card stays), and a text-copy variant whose title
+    says the status search is running (clipboard untouched).
+    Click elsewhere dismisses; never steals focus."""
     clicked = Signal()
+    order_clicked = Signal(str)
     MARGIN = 14
-    W, H = 308, 104
+    W, H = 336, 104
+    H_ORDER = 134
 
     def __init__(self):
         super().__init__()
         self.phone = ""
+        self.order_id = None
+        self.source = "image"
+        self._order_copied = False
+        self._order_rect = QRectF()
         self._rect = QRectF()
         self.setFixedSize(self.W + 2 * self.MARGIN,
                           self.H + 2 * self.MARGIN)
@@ -741,8 +750,18 @@ class PhoneCopiedPopup(FloatingWidget):
         self._rise.valueChanged.connect(self._on_rise)
         self._target_y = 0
 
-    def set_phone(self, phone):
+    def set_phone(self, phone, order_id=None, source="image"):
         self.phone = phone or ""
+        self.order_id = order_id or None
+        self.source = source
+        self._order_copied = False
+        height = self.H_ORDER if self.order_id else self.H
+        self.setFixedSize(self.W + 2 * self.MARGIN,
+                          height + 2 * self.MARGIN)
+        self.update()
+
+    def mark_order_copied(self):
+        self._order_copied = True
         self.update()
 
     # slide/fade-in -------------------------------------------------
@@ -766,12 +785,14 @@ class PhoneCopiedPopup(FloatingWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         m = self.MARGIN
-        rect = QRectF(m, m, self.W, self.H)
+        height = self.H_ORDER if self.order_id else self.H
+        rect = QRectF(m, m, self.W, height)
         self._rect = rect
         draw_card(p, rect, 18, fill=C("BG"), border=C("BORDER"),
                   shadow_strength=1.4)
-        # green phone medallion + red dot (Design B)
-        cx, cy, r = rect.left() + 40, rect.center().y(), 24
+        # green phone medallion + red dot (Design B); centred on
+        # the phone block, not the taller order-ID card
+        cx, cy, r = rect.left() + 40, rect.top() + self.H / 2, 24
         p.setPen(Qt.NoPen)
         p.setBrush(C("GREEN"))
         p.drawEllipse(QPointF(cx, cy), r, r)
@@ -783,25 +804,46 @@ class PhoneCopiedPopup(FloatingWidget):
         p.setBrush(C("RED"))
         p.drawEllipse(QPointF(cx + r - 3, cy - r + 3), 5, 5)
         # texts
-        title, number = phone_ocr.popup_lines(self.phone)
+        title, number, order_line, subtitle = phone_ocr.popup_lines(
+            self.phone, self.order_id, self.source)
         tx = rect.left() + 80
         tw = rect.right() - tx - 16
         p.setPen(C("GREEN_DARK"))
-        p.setFont(ui_font(12.5, True))
-        p.drawText(QRectF(tx, rect.top() + 14, tw, 24),
+        # the text-copy title is long; shrink to fit one line
+        p.setFont(ui_font(12.5 if len(title) <= 22 else 11, True))
+        p.drawText(QRectF(tx, rect.top() + 12, tw, 24),
                    Qt.AlignVCenter, title)
         p.setPen(C("INK"))
         num_font = ui_font(19, True)
         num_font.setLetterSpacing(QFont.AbsoluteSpacing, 1.2)
         p.setFont(num_font)
-        p.drawText(QRectF(tx, rect.top() + 38, tw, 32),
+        p.drawText(QRectF(tx, rect.top() + 36, tw, 32),
                    Qt.AlignVCenter, number)
         p.setPen(C("MUTED"))
         p.setFont(ui_font(9.5))
-        p.drawText(QRectF(tx, rect.top() + 72, tw, 20),
-                   Qt.AlignVCenter, "Ctrl+V দিয়ে যেখানে খুশি বসান")
+        p.drawText(QRectF(tx, rect.top() + 70, tw, 20),
+                   Qt.AlignVCenter, subtitle)
+        # order ID row (v2.1.7): click copies it, card stays
+        self._order_rect = QRectF()
+        if order_line:
+            row = QRectF(rect.left() + 16, rect.top() + 96,
+                         rect.width() - 32, 28)
+            self._order_rect = row
+            p.setPen(Qt.NoPen)
+            p.setBrush(C("SOFT"))
+            p.drawRoundedRect(row, 9, 9)
+            p.setPen(C("GREEN_DARK") if self._order_copied
+                     else C("INK"))
+            p.setFont(ui_font(10.5, True))
+            label = ("✓ অর্ডার আইডি কপি হয়েছে: " + self.order_id
+                     if self._order_copied else order_line)
+            p.drawText(row.adjusted(12, 0, -8, 0),
+                       Qt.AlignVCenter, label)
 
-    def mousePressEvent(self, _e):
+    def mousePressEvent(self, e):
+        if self.order_id and self._order_rect.contains(e.position()):
+            self.order_clicked.emit(self.order_id)
+            return
         self.clicked.emit()
 
 

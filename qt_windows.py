@@ -497,9 +497,17 @@ class SettingsWindow(BaseWindow):
         card, c = make_card()
         switch_row(c, "ছবি কপি করলে নাম্বার অটো-কপি",
                    "স্ক্রিনশট কপি করলেই ফোন নাম্বার নিজে নিজে "
-                   "কপি হয়ে পপআপে দেখাবে (অফলাইন OCR)",
+                   "কপি হয়ে পপআপে দেখাবে (অফলাইন OCR)। "
+                   "অর্ডার আইডি থাকলে পপআপে দেখাবে, ক্লিকে কপি হবে",
                    a.settings.get("phone_ocr_enabled", True),
                    a.set_phone_ocr)
+        switch_row(c, "স্ট্যাটাস স্ক্রিপ্ট সংযোগ",
+                   "নাম্বার পেলেই Believers স্ট্যাটাস স্ক্রিপ্টকে "
+                   "জানিয়ে দেবে (শুধু এই PC-র ভিতরে)। নাম্বারসহ "
+                   "লেখা কপি করলেও স্ট্যাটাস খুঁজবে, আপনার কপি "
+                   "করা লেখা বদলাবে না",
+                   a.settings.get("status_bridge_enabled", True),
+                   a.set_status_bridge)
         lay.addWidget(card)
         section(lay, "শেখা শব্দ", "আপনার বেশি লেখা শব্দ সাজেশনে সবার আগে আসে")
         card, c = make_card()

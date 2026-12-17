@@ -1,4 +1,4 @@
-"""ছবি থেকে ফোন নাম্বার (v2.1.6).
+"""ছবি থেকে ফোন নাম্বার (v2.1.6; অর্ডার আইডি v2.1.7).
 
 User copies a customer screenshot (right-click Copy image /
 Win+Shift+S); Kolom watches the clipboard, OCRs the image OFFLINE
@@ -9,7 +9,9 @@ and if a
 Bangladeshi mobile number is found it is AUTOMATICALLY copied
 to the clipboard (v2.1.6: no second click) and the UI shows a
 small popup "✓ নাম্বার কপি হয়েছে" with the number.  No number,
-no popup, clipboard untouched.  Order IDs are ignored.
+no popup, clipboard untouched.  v2.1.7: an order ID found in
+the same screenshot (BS12263794751517, "Order ID: ...") is
+shown under the number; clicking it copies the order ID.
 
 Pure logic (phone extraction, clipboard-change decision) is
 platform-free and unit-tested; WinRT/PowerShell runs lazily and
@@ -80,6 +82,36 @@ def extract_phone(text):
     return found[0] if found else None
 
 
+# Order ID (v2.1.7): Believers IDs look like BS12263794751517.
+# A labelled ID ("Order Number: X", "Order ID: X", "অর্ডার আইডি: X")
+# wins; a bare BS+digits token is the fallback.  The label pattern
+# requires a digit in the ID so "Order ID: Phone" style OCR noise
+# and plain words never match.
+_BS_ORDER_RE = re.compile(r"(?<![A-Za-z0-9])BS\d{8,}(?!\d)")
+_LABELLED_ORDER_RE = re.compile(
+    r"(?:order\s*(?:number|no\.?|id|#)?|অর্ডার\s*(?:নাম্বার|নম্বর|আইডি)?)"
+    r"\s*[:#\-]?\s*([A-Za-z]{1,4}[-]?\d[\w\-]{4,})",
+    re.IGNORECASE)
+
+
+def extract_order_id(text):
+    """Order ID from OCR/copied text, or None."""
+    if not text:
+        return None
+    normalized = normalize_digits(text)
+    for match in _LABELLED_ORDER_RE.finditer(normalized):
+        candidate = match.group(1).strip("-")
+        # A phone number after an "order" label is not an order ID,
+        # and neither is a bare date/amount.
+        if _clean(candidate) or re.fullmatch(r"\d[\d\-]*", candidate):
+            continue
+        if any(ch.isalpha() for ch in candidate):
+            return candidate.upper() if candidate[:2].upper() == "BS" \
+                else candidate
+    match = _BS_ORDER_RE.search(normalized)
+    return match.group(0) if match else None
+
+
 def image_fingerprint(png_bytes):
     return hashlib.sha256(png_bytes or b"").hexdigest()
 
@@ -115,9 +147,21 @@ def format_phone(phone):
     return f"{phone[:5]} {phone[5:]}" if len(phone) == 11 else phone
 
 
-def popup_lines(phone):
-    """(title, number) shown by the auto-copy popup."""
-    return "✓ নাম্বার কপি হয়েছে", format_phone(phone)
+def popup_lines(phone, order_id=None, source="image"):
+    """(title, number, order_line, subtitle) for the popup.
+
+    Image copy (v2.1.6): number auto-copied, Ctrl+V hint.
+    Text copy (v2.1.7): clipboard is NOT overwritten (the user
+    copied that text on purpose); the status script is searching
+    in the background instead.  order_line is None when the
+    screenshot/text carried no order ID."""
+    order_line = f"অর্ডার আইডি: {order_id}  ⧉" if order_id else None
+    if source == "text":
+        return ("নাম্বার পেয়েছি — স্ট্যাটাস খোঁজা হচ্ছে",
+                format_phone(phone), order_line,
+                "আপনার কপি করা লেখা বদলানো হয়নি")
+    return ("✓ নাম্বার কপি হয়েছে", format_phone(phone), order_line,
+            "Ctrl+V দিয়ে যেখানে খুশি বসান")
 
 
 class AutoCopyCoordinator:
@@ -277,16 +321,32 @@ def ocr_with_tesseract(path, runner=None, timeout=20):
     runner = runner or subprocess.run
     variants = _image_variants(path)
     best = ""
+    phone_text = ""
     try:
-        for whitelist in (None, "0123456789+-"):
-            for variant in variants:
-                text = _run_tesseract(exe, tessdata, variant,
-                                      runner, timeout,
-                                      whitelist=whitelist)
-                if text and extract_phone(text):
+        # Plain pass on every variant: return at once when one
+        # variant carries BOTH phone and order ID (v2.1.7);
+        # phone-only keeps looking at the other variants for the
+        # order ID, but never falls to the digits pass (it cannot
+        # read the BS letters anyway).
+        for variant in variants:
+            text = _run_tesseract(exe, tessdata, variant,
+                                  runner, timeout)
+            if text and extract_phone(text):
+                if extract_order_id(text):
                     return text
-                if text and not best:
-                    best = text
+                phone_text = phone_text or text
+            elif text and not best:
+                best = text
+        if phone_text:
+            return phone_text
+        for variant in variants:
+            text = _run_tesseract(exe, tessdata, variant,
+                                  runner, timeout,
+                                  whitelist="0123456789+-")
+            if text and extract_phone(text):
+                return text
+            if text and not best:
+                best = text
         return best
     finally:
         for variant in variants[1:]:
@@ -398,7 +458,20 @@ def ocr_png_bytes(png_bytes, ocr_file=None):
 
 def phone_from_png(png_bytes, ocr_file=None):
     """PNG bytes -> BD phone number or None (never raises)."""
+    return details_from_png(png_bytes, ocr_file=ocr_file)[0]
+
+
+def details_from_png(png_bytes, ocr_file=None):
+    """PNG bytes -> (phone, order_id), either may be None.
+
+    Never raises.  Order ID is only reported alongside a phone:
+    a screenshot with an order ID but no number stays silent,
+    exactly like v2.1.6."""
     try:
-        return extract_phone(ocr_png_bytes(png_bytes, ocr_file=ocr_file))
+        text = ocr_png_bytes(png_bytes, ocr_file=ocr_file)
     except Exception:
-        return None
+        return None, None
+    phone = extract_phone(text)
+    if not phone:
+        return None, None
+    return phone, extract_order_id(text)

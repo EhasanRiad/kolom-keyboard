@@ -94,6 +94,19 @@ def run_self_test(base=None, out_path=None, import_module=None):
         return text
     check("typing engine", _engine)
 
+    def _status_bridge():
+        # v2.1.7: localhost bridge module bundled + payload shape
+        import status_bridge
+        store = status_bridge.LatestPhoneStore()
+        payload = store.publish("01823881186", "BS12263794751517",
+                                source="image")
+        assert payload["phone"] == "01823881186"
+        assert payload["order_id"] == "BS12263794751517"
+        assert status_bridge.phone_from_copied_text(
+            "নাম্বার ০১৮২৩৮৮১১৮৬") == "01823881186"
+        return f"port {status_bridge.PORT}"
+    check("status bridge (localhost)", _status_bridge)
+
     lines.append("SELF-TEST " + ("FAILED: " + ", ".join(failures)
                                  if failures else "PASSED"))
     report = "\n".join(lines) + "\n"

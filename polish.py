@@ -59,6 +59,10 @@ DEFAULT_SETTINGS = {
     "custom_suggestions_enabled": False,
     # v2.1.4 ছবি থেকে ফোন নাম্বার কপি (clipboard image OCR)
     "phone_ocr_enabled": True,
+    # v2.1.7 স্ট্যাটাস স্ক্রিপ্ট সংযোগ (localhost bridge for the
+    # Believers order-status userscript; copied text with a
+    # phone number also triggers the status search)
+    "status_bridge_enabled": True,
     "auto_update": True, "skipped_version": "",
     "last_update_check": 0,
     # v1.8.0 production polish
@@ -70,6 +74,7 @@ DEFAULT_SETTINGS = {
 _BOOL_KEYS = ("indicator", "topbar", "probhat_enabled",
               "phonetic_enabled", "suggestions_enabled",
               "custom_suggestions_enabled", "phone_ocr_enabled",
+              "status_bridge_enabled",
               "voice_enabled", "auto_update", "topbar_mini",
               "per_app_mode", "welcome_seen", "crash_restart")
 
