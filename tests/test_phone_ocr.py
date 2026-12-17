@@ -1,4 +1,4 @@
-"""v2.1.4 ছবি থেকে ফোন নাম্বার: extraction + clipboard gate."""
+"""v2.1.5 ছবি থেকে ফোন নাম্বার: extraction + clipboard gate."""
 
 import os
 import sys
@@ -81,6 +81,85 @@ class SettingsTests(unittest.TestCase):
         out = polish.sanitize_settings(
             {"phone_ocr_enabled": False}, MODES)
         self.assertFalse(out["phone_ocr_enabled"])
+
+
+
+class BundledTesseractTests(unittest.TestCase):
+    """v2.1.5: bundled Tesseract first, Windows OCR fallback."""
+
+    def _fake_bundle(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(d, "tessdata"))
+        open(os.path.join(d, "tesseract.exe"), "wb").close()
+        open(os.path.join(d, "tessdata", "eng.traineddata"),
+             "wb").close()
+        return d
+
+    def test_find_and_run_tesseract_first(self):
+        from unittest import mock
+
+        class Proc:
+            returncode = 0
+            stdout = "Phone: 01823881186\n"
+
+        calls = []
+
+        def runner(cmd, **kw):
+            calls.append(cmd)
+            return Proc()
+
+        with mock.patch.dict(os.environ,
+                             {"KOLOM_TESSERACT_DIR":
+                              self._fake_bundle()}):
+            found = phone_ocr.find_tesseract()
+            self.assertIsNotNone(found)
+            text = phone_ocr.ocr_image_file("shot.png",
+                                            runner=runner)
+        self.assertEqual(phone_ocr.extract_phone(text),
+                         "01823881186")
+        # Tesseract ran; PowerShell fallback never needed.
+        self.assertTrue(calls[0][0].endswith("tesseract.exe"))
+        self.assertIn("--psm", calls[0])
+        self.assertFalse(any("powershell" in str(c) for c in calls))
+
+    def test_digits_whitelist_second_pass(self):
+        from unittest import mock
+
+        class Proc:
+            def __init__(self, out):
+                self.returncode = 0
+                self.stdout = out
+
+        def runner(cmd, **kw):
+            if any("tessedit_char_whitelist" in str(c)
+                   for c in cmd):
+                return Proc("01823881186")
+            return Proc("garbled no digits")
+
+        with mock.patch.dict(os.environ,
+                             {"KOLOM_TESSERACT_DIR":
+                              self._fake_bundle()}):
+            text = phone_ocr.ocr_with_tesseract("shot.png",
+                                                runner=runner)
+        self.assertEqual(phone_ocr.extract_phone(text),
+                         "01823881186")
+
+    def test_windows_fallback_when_no_tesseract(self):
+        from unittest import mock
+
+        class Proc:
+            returncode = 0
+            stdout = "Phone: 01712345678\n"
+
+        with mock.patch.dict(os.environ,
+                             {"KOLOM_TESSERACT_DIR": "/nonexistent"}), \
+                mock.patch.object(phone_ocr, "_candidate_tesseract_dirs",
+                                  return_value=["/nonexistent"]):
+            text = phone_ocr.ocr_image_file(
+                "shot.png", runner=lambda cmd, **kw: Proc())
+        self.assertEqual(phone_ocr.extract_phone(text),
+                         "01712345678")
 
 
 if __name__ == "__main__":
