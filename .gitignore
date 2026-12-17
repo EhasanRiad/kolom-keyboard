@@ -5,3 +5,6 @@ dist/
 dist-installer/
 *.spec
 release-notes.md
+tess-cache/
+tess-install/
+tesseract-bundle/

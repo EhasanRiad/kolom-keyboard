@@ -21,18 +21,136 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies + PyInstaller
         run: pip install pyinstaller -r requirements.txt
+      # Bundled Tesseract OCR (v2.1.5): Windows.Media.Ocr read
+      # nothing on PCs without an OCR language pack, so the
+      # phone-copy button never appeared. Ship Tesseract inside
+      # the exe instead. Pinned UB Mannheim 5.4.0 installer,
+      # SHA-256 verified before use; only tesseract.exe + DLLs +
+      # eng.traineddata are staged (no training tools, no extra
+      # languages) to keep the installer small.
+      - name: Cache Tesseract installer
+        uses: actions/cache@v4
+        with:
+          path: tess-cache
+          key: tesseract-5.4.0.20240606-c885fff6998e0608
+      - name: Download + stage bundled Tesseract OCR
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/UB-Mannheim/tesseract/releases/download/v5.4.0.20240606/tesseract-ocr-w64-setup-5.4.0.20240606.exe'
+          $sha = 'c885fff6998e0608ba4bb8ab51436e1c6775c2bafc2559a19b423e18678b60c9'
+          New-Item -ItemType Directory -Force tess-cache | Out-Null
+          $setup = Join-Path $PWD 'tess-cache\tesseract-setup.exe'
+          if (-not (Test-Path $setup)) {
+            Invoke-WebRequest -Uri $url -OutFile $setup
+          }
+          $actual = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          Write-Host "tesseract installer sha256: $actual"
+          if ($actual -ne $sha) { Write-Host 'SHA256 MISMATCH'; exit 1 }
+          $installDir = Join-Path $PWD 'tess-install'
+          if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
+          # Run #35: NSIS silent install exited but tesseract.exe
+          # never appeared in /D dir (Start-Process ArgumentList
+          # quoting / NSIS quirks). Extract the installer with
+          # 7-Zip instead (preinstalled on windows-latest) --
+          # no install, no registry, deterministic layout.
+          # Silent install stays as fallback.
+          function Find-TesseractExe($root) {
+            if (-not (Test-Path $root)) { return $null }
+            $hit = Get-ChildItem $root -Recurse -Filter 'tesseract.exe' -File -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($hit) { return $hit.FullName }
+            return $null
+          }
+          $tessExe = $null
+          $sevenZip = @(
+            (Get-Command 7z -ErrorAction SilentlyContinue).Source,
+            "$env:ProgramFiles\7-Zip\7z.exe",
+            "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if ($sevenZip) {
+            Write-Host "extracting installer with $sevenZip"
+            & $sevenZip x $setup "-o$installDir" -y | Out-Host
+            Write-Host "7z exit code $LASTEXITCODE"
+            $tessExe = Find-TesseractExe $installDir
+          } else {
+            Write-Host '7-Zip not found on runner'
+          }
+          if (-not $tessExe) {
+            Write-Host '7z extraction gave no tesseract.exe; falling back to NSIS silent install'
+            if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
+            # NSIS: /D must be the LAST argument and UNQUOTED, so
+            # pass one raw Arguments string (ArgumentList would
+            # quote it). Workspace path on the runner has no
+            # spaces, which /D requires.
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $setup
+            $psi.Arguments = "/S /D=$installDir"
+            $psi.UseShellExecute = $false
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $proc.WaitForExit()
+            Write-Host "tesseract setup exit $($proc.ExitCode)"
+            # NSIS can return before files finish landing; poll.
+            $deadline = (Get-Date).AddSeconds(60)
+            while (-not $tessExe -and (Get-Date) -lt $deadline) {
+              $tessExe = Find-TesseractExe $installDir
+              if (-not $tessExe) { Start-Sleep -Seconds 2 }
+            }
+          }
+          if (-not $tessExe) {
+            Write-Host 'tesseract.exe NOT FOUND after 7z extract + silent install. Directory listing:'
+            foreach ($root in @($installDir, "$env:ProgramFiles\Tesseract-OCR", "${env:ProgramFiles(x86)}\Tesseract-OCR")) {
+              Write-Host "--- $root ---"
+              if (Test-Path $root) {
+                Get-ChildItem $root -Recurse -File -ErrorAction SilentlyContinue |
+                  Select-Object -First 100 |
+                  ForEach-Object { Write-Host ("  {0} {1:N1} KB" -f $_.FullName, ($_.Length/1KB)) }
+              } else {
+                Write-Host '  (does not exist)'
+              }
+            }
+            exit 1
+          }
+          $installDir = Split-Path $tessExe -Parent
+          Write-Host "tesseract.exe: $tessExe"
+          $bundle = Join-Path $PWD 'tesseract-bundle'
+          if (Test-Path $bundle) { Remove-Item $bundle -Recurse -Force }
+          New-Item -ItemType Directory -Force (Join-Path $bundle 'tessdata') | Out-Null
+          Copy-Item (Join-Path $installDir 'tesseract.exe') $bundle
+          Copy-Item (Join-Path $installDir '*.dll') $bundle
+          # eng.traineddata: use tessdata_fast (4 MB vs ~15 MB best;
+          # digits/labels read the same), SHA-256 pinned.
+          $eng = Join-Path $PWD 'tess-cache\eng.traineddata'
+          if (-not (Test-Path $eng)) {
+            Invoke-WebRequest -Uri 'https://github.com/tesseract-ocr/tessdata_fast/raw/main/eng.traineddata' -OutFile $eng
+          }
+          $engSha = (Get-FileHash $eng -Algorithm SHA256).Hash.ToLower()
+          Write-Host "eng.traineddata sha256: $engSha"
+          if ($engSha -ne '7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2') {
+            Write-Host 'eng.traineddata SHA256 MISMATCH'; exit 1
+          }
+          Copy-Item $eng (Join-Path $bundle 'tessdata')
+          foreach ($need in @('tesseract.exe','tessdata\eng.traineddata')) {
+            if (-not (Test-Path (Join-Path $bundle $need))) {
+              Write-Host "bundle missing $need"; exit 1
+            }
+          }
+          & (Join-Path $bundle 'tesseract.exe') --version
+          if ($LASTEXITCODE -ne 0) { Write-Host "bundled tesseract --version exit $LASTEXITCODE"; exit 1 }
+          $size = (Get-ChildItem $bundle -Recurse -File | Measure-Object Length -Sum).Sum
+          Write-Host ("tesseract bundle: {0:N1} MB, {1} files" -f ($size/1MB), (Get-ChildItem $bundle -Recurse -File).Count)
+          Get-ChildItem $bundle -Recurse -File | ForEach-Object { Write-Host ("  {0} {1:N1} MB" -f $_.FullName.Substring($bundle.Length+1), ($_.Length/1MB)) }
       - name: Run engine tests
         run: python -m unittest discover -s tests -v
       - name: Build KolomKeyboard.exe (onefile, windowed)
         run: >
           pyinstaller --onefile --windowed --name KolomKeyboard
-          --icon kolom.ico --add-data "kolom.ico;." --add-data "words_bn.txt;." --add-data "fonts;fonts"
+          --icon kolom.ico --add-data "kolom.ico;." --add-data "words_bn.txt;." --add-data "custom_seed.json;." --add-data "fonts;fonts" --add-data "tesseract-bundle;tesseract"
           --collect-all sherpa_onnx --collect-binaries sherpa_onnx
           --collect-data sherpa_onnx --hidden-import sherpa_onnx
           --collect-all sounddevice --collect-binaries sounddevice
           --collect-data sounddevice --hidden-import sounddevice
           --collect-data certifi --hidden-import certifi
-          --hidden-import numpy --hidden-import app_qt --hidden-import app
+          --hidden-import numpy --hidden-import app_qt --hidden-import app --hidden-import fast_insert --hidden-import phone_ocr
           --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick
           --exclude-module PySide6.QtQuickWidgets --exclude-module PySide6.QtNetwork
           --exclude-module PySide6.QtOpenGL --exclude-module PySide6.QtOpenGLWidgets
@@ -68,6 +186,15 @@ jobs:
             if ($text -notlike "*$need*") { Write-Host "missing log line: $need"; exit 1 }
           }
           if (-not (Test-Path $marker)) { Write-Host 'handshake marker missing'; exit 1 }
+      # Hard fail (not warning): bundled Tesseract MUST read the
+      # phone number from generated light + dark images.
+      - name: Smoke test bundled Tesseract OCR phone extraction
+        shell: pwsh
+        env:
+          KOLOM_TESSERACT_DIR: ${{ github.workspace }}\tesseract-bundle
+        run: |
+          python tools/ci_ocr_smoke.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke test live updater fetch
         shell: pwsh
         run: |
@@ -191,7 +318,66 @@ jobs:
 
           **ডাউনলোড:** নিচের ``KolomKeyboard-Setup.exe`` ইনস্টল করুন।
 
-          নতুন v1.8.1 — চিহ্নসহ লেখায়ও সাজেশন:
+          নতুন v2.1.6 — নাম্বার অটোমেটিক কপি:
+          - স্ক্রিনশট কপি করলেই ফোন নাম্বার নিজে নিজে কপি
+            হয়ে যাবে, আরেকবার ক্লিক লাগবে না। পপআপে
+            "নাম্বার কপি হয়েছে" আর নাম্বারটা দেখাবে,
+            সরাসরি Ctrl+V দিয়ে বসান।
+          আগের v2.1.5 — ছবি থেকে ফোন নাম্বার সব PC-তে চলবে:
+          - v2.1.4-এ Windows-এর OCR অনেক PC-তে কিছুই পড়তে
+            পারত না, বাটন আসত না। এখন অ্যাপের সাথেই নিজস্ব
+            OCR (Tesseract, অফলাইন) বান্ডল করা — স্ক্রিনশট
+            কপি করলেই "📞 নাম্বার কপি" বাটন, এক ক্লিকে কপি।
+          আগের v2.1.4 — ছবি থেকে ফোন নাম্বার এক ক্লিকে কপি:
+          - কাস্টমারের স্ক্রিনশট কপি করুন (রাইট ক্লিক ->
+            Copy image, বা Win+Shift+S): কলম ছবিটা
+            অফলাইনে পড়ে ফোন নাম্বার পেলে ছোট বাটন
+            ভাসাবে, এক ক্লিকেই নাম্বার কপি। নাম্বার না
+            থাকলে বাটন আসবে না।
+          আগের v2.1.3 — স্পেস ছাড়াই দাম + বেশি ব্যবহারের মেসেজ আগে:
+          - নামের প্রথম অংশের পরেই সংখ্যা লিখুন, যেমন প্রা১২০০
+            বা প্রাইস1200: সাজেশনে "প্রাইস — ১২০০ টাকা" আসবে,
+            বসালে শুধু প্রোডাক্টের দামটা বদলাবে, বাকি
+            লেখা/ফরম্যাট হুবহু। প্রাইস ২৮০০ (স্পেসসহ) আগের
+            মতোই চলবে, সংখ্যা না লিখলে ডিফল্ট দাম।
+          - যেই সেভ করা মেসেজ বেশি বসাবেন, সাজেশনে সেটা
+            আগে আসবে।
+          - সাজেশন পপআপ আরো স্মুথ, দ্রুত টাইপে কাঁপবে না।
+          আগের v2.1.2 — দাম বদলে বসানো + টুলবার মোড ক্লিক:
+          - সেভ করা মেসেজের নামের পরে দাম লিখুন, যেমন
+            প্রাইস ২৮০০ বা প্রাইস 2800: সাজেশন থেকে বসালে
+            শুধু প্রোডাক্টের দামটা বদলে ২৮০০ বসবে, বাকি
+            লেখা/ফরম্যাট হুবহু, ডেলিভারি চার্জ বদলাবে না।
+            সংখ্যা না লিখলে ডিফল্ট দামই বসবে।
+          - টুলবারে মোডের নামে ক্লিক করলেই পরের মোড;
+            পাশের ছোট লিস্ট আইকনে ক্লিক করলে মোডের
+            তালিকা (বর্তমানে টিকসহ) খুলবে।
+          আগের v2.1.1 — সেভ করা মেসেজ এক মুহূর্তে বসে:
+          - আগে বড় মেসেজ অক্ষরে অক্ষরে বসত, অনেক সময় লাগত।
+            এখন ক্লিপবোর্ডে রেখে একবারে পেস্ট হয় (আগের
+            ক্লিপবোর্ড পরে ফেরত আসে), ফরম্যাট ও লাইন ভাঙা
+            হুবহু থাকে, চ্যাটে সেন্ড হয়ে যায় না।
+          - সেভ করা মেসেজ এখন শুধু Mine-এর ১৪২টি, আসল
+            ফরম্যাটিংসহ (আগে লাইন ভাঙা চাপা পড়েছিল, Admin
+            মেসেজও ছিল)। v2.1.0 থেকে আপডেট দিলে পুরোনো
+            তালিকা নিজে বদলে যাবে; নিজে যোগ/সম্পাদনা করা
+            সাজেশন থাকবে।
+          আগের v2.1.0 — আমার নিজের সাজেশন:
+          - সেটিংসে নতুন পাতা "আমার সাজেশন": ছোট নামের আন্ডারে
+            বড় সেভ করা মেসেজ রাখুন (যোগ/সম্পাদনা/মোছা, খোঁজা,
+            ইমপোর্ট/এক্সপোর্ট)। চালু করলে অভিধানের সাজেশন বন্ধ
+            থাকবে — পপআপে ১. টাইপ করা ইংরেজি কী, ২. লেখা
+            শব্দ (সিলেক্ট করা), তারপর নাম মিলিয়ে আপনার
+            সাজেশন। ↑↓ শুধু হাইলাইট সরাবে, Tab/ক্লিকে সেভ করা
+            পুরো লেখা হুবহু বসবে (একাধিক লাইনসহ, বাড়তি স্পেস
+            ছাড়া; লাইন ভাঙবে Shift+Enter-এ, তাই চ্যাটে মেসেজ
+            লাইন ধরে সেন্ড হয়ে যাবে না)। Enter আগের মতোই সেন্ড।
+          - সাজেশন জমা থাকে
+            %APPDATA%\KolomKeyboard\custom_suggestions.json-এ;
+            প্রথমবার বান্ডল করা উদাহরণ দিয়ে শুরু হবে।
+          আগের v2.0.1/v2.0.0 — নতুন Qt UI, ভয়েস কমান্ডের
+          নানা বানানেও দাঁড়ি/প্রশ্ন চিহ্ন বসে।
+          আগের v1.8.1 — চিহ্নসহ লেখায়ও সাজেশন:
           - (ঢ#০) জাতীয় লেখায় আগে সাজেশন আসত না, ঠিক হয়েছে।
             এখন শুধু চিহ্ন (#), শব্দ+চিহ্ন (পার,), সংখ্যা+চিহ্ন
             (১.৫, +৮৮০) — যা-ই লিখুন, ১ নম্বরে টাইপ করা

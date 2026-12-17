@@ -1157,15 +1157,26 @@ class KolomApp:
                                   fg=_hex(MODE_COLORS["bijoy_unicode"]),
                                   bg=BAR_BG, cursor="hand2")
         self._mode_dot.pack(side="left", padx=(0, 0))
-        self._mode_dot.bind("<Button-1>", lambda e: self._toggle_dropdown())
+        self._mode_dot.bind("<Button-1>", lambda e: self._cycle_mode())
         self._dropdown_btn = tk.Button(
             bar, text="", font=self._f(9, True), relief="flat", bd=0,
             padx=6, pady=2, takefocus=0, cursor="hand2", anchor="w",
             bg=BAR_BG, fg=INK, activebackground=BAR_HOVER,
-            activeforeground=INK, command=self._toggle_dropdown)
+            activeforeground=INK, command=self._cycle_mode)
         self._dropdown_btn.pack(side="left")
         self._hover(self._dropdown_btn, BAR_BG, BAR_HOVER)
-        widgets += [self._mode_dot, self._dropdown_btn]
+        # Small tray-like list icon (v2.1.2): mode label click
+        # cycles to the next mode; this opens the mode list.
+        self._tray_btn = tk.Button(
+            bar, text="\uE8FD" if icons else "▾",
+            font=(icons, 9) if icons else ("Segoe UI Symbol", 9),
+            relief="flat", bd=0, padx=3, pady=2, takefocus=0,
+            cursor="hand2", bg=BAR_BG, fg=BAR_MUTED,
+            activebackground=BAR_HOVER, activeforeground=INK,
+            command=self._toggle_dropdown)
+        self._tray_btn.pack(side="left")
+        self._hover(self._tray_btn, BAR_BG, BAR_HOVER)
+        widgets += [self._mode_dot, self._dropdown_btn, self._tray_btn]
 
         keycap = tk.Label(bar, text="F12", font=("Consolas", 8, "bold"),
                           fg=BAR_MUTED, bg=KEYCAP_BG, padx=4,
@@ -1242,7 +1253,7 @@ class KolomApp:
             widget.bind("<Double-Button-1>",
                         lambda e: self._toggle_topbar_mini())
         for widget in [canvas, bar, logo, keycap, self._mode_dot,
-                       self._dropdown_btn] + extras:
+                       self._dropdown_btn, self._tray_btn] + extras:
             widget.bind("<Button-3>", self._show_context_menu)
 
         win.update_idletasks()
@@ -1534,6 +1545,13 @@ class KolomApp:
         self._menu_esc_after = self.root.after(90, self._menu_esc_poll)
 
     # -- mode dropdown menu --------------------------------------------------
+    def _cycle_mode(self):
+        # Toolbar mode-label click (v2.1.2): next enabled mode.
+        self._hide_dropdown()
+        mode = self.controller.cycle_mode()
+        if mode:
+            self._on_mode_changed(mode)
+
     def _toggle_dropdown(self):
         if self._dropdown is not None and self._dropdown.winfo_exists() \
                 and self._dropdown.winfo_viewable():

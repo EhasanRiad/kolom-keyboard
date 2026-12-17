@@ -15,9 +15,12 @@ Design notes:
 """
 
 import ctypes
+import os
 import queue
 import threading
 from ctypes import wintypes
+
+import fast_insert
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -265,6 +268,56 @@ def send_vk(vk):
     _send_inputs([_key_input(vk, 0, 0), _key_input(vk, 0, KEYEVENTF_KEYUP)])
 
 
+VK_RETURN = 0x0D
+
+
+VK_V = 0x56
+
+
+def send_ctrl_v():
+    _send_inputs([
+        _key_input(VK_CONTROL, 0, 0),
+        _key_input(VK_V, 0, 0),
+        _key_input(VK_V, 0, KEYEVENTF_KEYUP),
+        _key_input(VK_CONTROL, 0, KEYEVENTF_KEYUP),
+    ])
+
+
+def _insert_log(message):
+    try:
+        base = os.path.join(os.environ.get("APPDATA", ""),
+                            "KolomKeyboard")
+        os.makedirs(base, exist_ok=True)
+        with open(os.path.join(base, "insert.log"), "a",
+                  encoding="utf-8") as fh:
+            fh.write(message + "\n")
+    except Exception:
+        pass
+
+
+def send_paste(backspaces, text):
+    """Delete the typed word, insert the saved message in one
+    shot: clipboard Ctrl+V, batched SendInput fallback."""
+    if backspaces:
+        send_backspaces(backspaces)
+    fast_insert.insert_text_fast(
+        text, send_paste=send_ctrl_v,
+        send_batch=lambda events: _send_inputs(
+            [_key_input(vk, scan, flags) for vk, scan, flags in events]),
+        log=_insert_log)
+
+
+def send_shift_enter():
+    """Shift+Enter: line break inside a saved custom message
+    (v2.1.0) without sending it in a chat box."""
+    _send_inputs([
+        _key_input(VK_SHIFT, 0, 0),
+        _key_input(VK_RETURN, 0, 0),
+        _key_input(VK_RETURN, 0, KEYEVENTF_KEYUP),
+        _key_input(VK_SHIFT, 0, KEYEVENTF_KEYUP),
+    ])
+
+
 class HookService:
     """Owns the hook thread + output worker thread.
 
@@ -313,6 +366,10 @@ class HookService:
                     send_backspaces(payload)
                 elif kind == "key":
                     send_vk(payload)
+                elif kind == "shift_enter":
+                    send_shift_enter()
+                elif kind == "paste":
+                    send_paste(*payload)
                 elif kind == "sequence":
                     for sub_kind, sub_payload in payload:
                         if sub_kind == "text":
@@ -321,6 +378,10 @@ class HookService:
                             send_backspaces(sub_payload)
                         elif sub_kind == "key":
                             send_vk(sub_payload)
+                        elif sub_kind == "shift_enter":
+                            send_shift_enter()
+                        elif sub_kind == "paste":
+                            send_paste(*sub_payload)
             except Exception:
                 pass  # never let the worker die on a bad job
 

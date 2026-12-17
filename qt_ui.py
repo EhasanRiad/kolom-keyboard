@@ -178,6 +178,13 @@ class SuggestionPopup(FloatingWidget):
         return self.CARD_W + m, self.card_height() + m
 
     def set_content(self, words, active, learned=(), ansi=False):
+        # Smoothness (v2.1.3): identical content = no redraw,
+        # no animation restart, however fast the typing is.
+        if (list(words) == self.words and ansi == self.ansi
+                and set(learned) == self.learned
+                and self.active == max(0, min(active, len(words) - 1))
+                and self.isVisible()):
+            return
         count_changed = len(words) != len(self.words)
         self.words = list(words)
         self.learned = set(learned)
@@ -237,7 +244,11 @@ class SuggestionPopup(FloatingWidget):
             else:
                 p.setFont(ui_font(11.5, i == self.active))
             p.setPen(C("MUTED") if raw else C("INK"))
-            p.drawText(r, Qt.AlignVCenter | Qt.AlignLeft, word)
+            # Long custom-suggestion names elide instead of
+            # spilling out of the card.
+            shown = p.fontMetrics().elidedText(
+                word, Qt.ElideRight, int(r.width()))
+            p.drawText(r, Qt.AlignVCenter | Qt.AlignLeft, shown)
             if i in self.learned:
                 p.setFont(ui_font(8.5, True, "Segoe UI Symbol"))
                 p.setPen(C("GREEN"))
@@ -366,7 +377,8 @@ class MenuPopup(FloatingWidget):
 # Top bar
 # ---------------------------------------------------------------------------
 class TopBar(FloatingWidget):
-    dropdown = Signal()
+    dropdown = Signal()       # small tray/list icon -> mode list
+    cycle_mode = Signal()     # mode label click -> next mode (v2.1.2)
     action = Signal(str)          # converter / chart / settings / voice / hide
     context = Signal(object)      # global QPoint
     moved = Signal()
@@ -401,9 +413,25 @@ class TopBar(FloatingWidget):
         self.mode_btn.setFlat(True)
         self.mode_btn.setCursor(Qt.PointingHandCursor)
         self.mode_btn.setFocusPolicy(Qt.NoFocus)
-        self.mode_btn.clicked.connect(self.dropdown)
+        self.mode_btn.setToolTip("ক্লিক করলে পরের মোড")
+        # Click (not drag) on the mode label cycles to the next
+        # mode; dragging from it still moves the bar -- handled
+        # in eventFilter below, so no clicked() connection here.
         lay.addSpacing(2)
         lay.addWidget(self.mode_btn)
+        # Small tray-like list icon: opens the mode dropdown
+        # (all enabled modes, current ticked).
+        self.tray_btn = QToolButton()
+        self.tray_btn.setText("\uE8FD" if icon_family() else "▾")
+        self.tray_btn.setToolTip("মোড বাছাই")
+        self.tray_btn.setCursor(Qt.PointingHandCursor)
+        self.tray_btn.setFocusPolicy(Qt.NoFocus)
+        self.tray_btn.setFixedSize(22, 28)
+        lay.addWidget(self.tray_btn)
+        self._press = None        # (widget, global pos, bar pos)
+        self._press_dragged = False
+        self.mode_btn.installEventFilter(self)
+        self.tray_btn.installEventFilter(self)
         self.keycap = QLabel("F12")
         self.keycap.setAlignment(Qt.AlignCenter)
         lay.addSpacing(4)
@@ -506,6 +534,41 @@ class TopBar(FloatingWidget):
                   border=C("BAR_BORDER"), shadow_strength=0.9)
 
     # drag / menus -----------------------------------------------------
+    def eventFilter(self, obj, event):
+        # Mode label / tray icon: a plain click acts (cycle /
+        # dropdown); press-and-move drags the whole bar instead,
+        # so the bar stays draggable from anywhere (v2.1.2).
+        from PySide6.QtCore import QEvent
+        if obj in (getattr(self, "mode_btn", None),
+                   getattr(self, "tray_btn", None)):
+            if event.type() == QEvent.MouseButtonPress \
+                    and event.button() == Qt.LeftButton:
+                self._press = (obj,
+                               event.globalPosition().toPoint(),
+                               self.pos())
+                self._press_dragged = False
+                return True
+            if event.type() == QEvent.MouseMove and self._press:
+                delta = event.globalPosition().toPoint() - self._press[1]
+                if self._press_dragged or delta.manhattanLength() > 4:
+                    self._press_dragged = True
+                    self.move(self._press[2] + delta)
+                return True
+            if event.type() == QEvent.MouseButtonRelease \
+                    and event.button() == Qt.LeftButton and self._press:
+                obj0, _pos, _bar = self._press
+                dragged = self._press_dragged
+                self._press = None
+                self._press_dragged = False
+                if dragged:
+                    self.moved.emit()
+                elif obj0 is self.mode_btn:
+                    self.cycle_mode.emit()
+                else:
+                    self.dropdown.emit()
+                return True
+        return super().eventFilter(obj, event)
+
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
             self._drag = e.globalPosition().toPoint() - self.pos()
@@ -654,3 +717,93 @@ class VoicePill(FloatingWidget):
     def mousePressEvent(self, e):
         if self._stop_rect.contains(e.position()):
             self.stop_clicked.emit()
+
+
+class PhoneCopiedPopup(FloatingWidget):
+    """v2.1.6: screenshot copied -> number auto-copied -> this
+    card confirms it.  Design B সাদা খাতা: warm paper card,
+    deep-green phone medallion, red dot, big number.
+    Click dismisses; never steals focus."""
+    clicked = Signal()
+    MARGIN = 14
+    W, H = 308, 104
+
+    def __init__(self):
+        super().__init__()
+        self.phone = ""
+        self._rect = QRectF()
+        self.setFixedSize(self.W + 2 * self.MARGIN,
+                          self.H + 2 * self.MARGIN)
+        self.setCursor(Qt.PointingHandCursor)
+        self._rise = QVariantAnimation(self)
+        self._rise.setDuration(170)
+        self._rise.setEasingCurve(QEasingCurve.OutCubic)
+        self._rise.valueChanged.connect(self._on_rise)
+        self._target_y = 0
+
+    def set_phone(self, phone):
+        self.phone = phone or ""
+        self.update()
+
+    # slide/fade-in -------------------------------------------------
+    def show_at(self, x, y):
+        self._target_y = y
+        self.move(x, y + 14)
+        self.setWindowOpacity(0.0)
+        self.show_inactive()
+        self.raise_()
+        self._rise.stop()
+        self._rise.setStartValue(0.0)
+        self._rise.setEndValue(1.0)
+        self._rise.start()
+
+    def _on_rise(self, t):
+        self.setWindowOpacity(float(t))
+        self.move(self.x(), int(self._target_y + 14 * (1 - t)))
+
+    def paintEvent(self, _e):
+        import phone_ocr
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        m = self.MARGIN
+        rect = QRectF(m, m, self.W, self.H)
+        self._rect = rect
+        draw_card(p, rect, 18, fill=C("BG"), border=C("BORDER"),
+                  shadow_strength=1.4)
+        # green phone medallion + red dot (Design B)
+        cx, cy, r = rect.left() + 40, rect.center().y(), 24
+        p.setPen(Qt.NoPen)
+        p.setBrush(C("GREEN"))
+        p.drawEllipse(QPointF(cx, cy), r, r)
+        p.setPen(QColor("white"))
+        p.setFont(ui_font(17, True))
+        p.drawText(QRectF(cx - r, cy - r - 1, 2 * r, 2 * r),
+                   Qt.AlignCenter, "☎")
+        p.setPen(Qt.NoPen)
+        p.setBrush(C("RED"))
+        p.drawEllipse(QPointF(cx + r - 3, cy - r + 3), 5, 5)
+        # texts
+        title, number = phone_ocr.popup_lines(self.phone)
+        tx = rect.left() + 80
+        tw = rect.right() - tx - 16
+        p.setPen(C("GREEN_DARK"))
+        p.setFont(ui_font(12.5, True))
+        p.drawText(QRectF(tx, rect.top() + 14, tw, 24),
+                   Qt.AlignVCenter, title)
+        p.setPen(C("INK"))
+        num_font = ui_font(19, True)
+        num_font.setLetterSpacing(QFont.AbsoluteSpacing, 1.2)
+        p.setFont(num_font)
+        p.drawText(QRectF(tx, rect.top() + 38, tw, 32),
+                   Qt.AlignVCenter, number)
+        p.setPen(C("MUTED"))
+        p.setFont(ui_font(9.5))
+        p.drawText(QRectF(tx, rect.top() + 72, tw, 20),
+                   Qt.AlignVCenter, "Ctrl+V দিয়ে যেখানে খুশি বসান")
+
+    def mousePressEvent(self, _e):
+        self.clicked.emit()
+
+
+# Back-compat alias (v2.1.4/2.1.5 name).
+PhoneCopyButton = PhoneCopiedPopup

@@ -27,6 +27,14 @@ A decision is a dict:
                               Symbol sequences (v1.8.1: (ঢ#০), #, পার,)
                               likewise show only rows 1-2 -- raw keys /
                               exact typed sequence -- never nothing.
+                              Custom mode (v2.1.0, আমার নিজের সাজেশন):
+                              dictionary rows OFF; rows 3-5 are the
+                              user's own saved suggestions matching
+                              the typed name.  Arrows only highlight
+                              a custom row (big text is not live-
+                              replaced); Tab/click inserts the full
+                              saved text exactly, no trailing space.
+                              Enter still sends the typed word as-is.
     suggestion_highlight: int highlighted row index (starts at row 2,
                               the typed word).  Arrow Up/Down moves it
                               AND live-replaces the word in the text with
@@ -37,7 +45,10 @@ A decision is a dict:
     voice_cancel: bool        Esc pressed while dictating (discard)
 """
 
+import re
+
 from engine import CompositionEngine, MODES, BANGLA_MODES
+import custom as _custom
 
 # Virtual-key codes (Windows values, plain ints so this stays portable)
 VK_BACK = 0x08
@@ -149,7 +160,8 @@ def _pass():
 
 class KeyboardController:
     def __init__(self, mode="bijoy_unicode", enabled_modes=None,
-                 suggester=None, suggestions_enabled=True):
+                 suggester=None, suggestions_enabled=True,
+                 custom_enabled=False, custom_store=None):
         # enabled_modes=None means all five (library/test default);
         # the app passes main 3 + whichever optional modes are on.
         self.enabled_modes = tuple(
@@ -162,6 +174,17 @@ class KeyboardController:
         self.last_bangla = mode if mode in BANGLA_MODES else "bijoy_unicode"
         self.suggester = suggester
         self.suggestions_enabled = suggestions_enabled
+        # আমার নিজের সাজেশন (v2.1.0): custom_store is a
+        # custom.CustomSuggestions (or anything with
+        # match(typed, raw, limit) -> [{name, text}]).
+        self.custom_enabled = bool(custom_enabled)
+        self.custom_store = custom_store
+        # Entries behind popup rows 3-5 in custom mode, parallel
+        # to current_suggestions[2:]; [] in normal mode.
+        self.current_custom = []
+        # (amount, replace_chars) while the popup is a price-
+        # override row set ("প্রাইস ২৮০০", v2.1.2), else None.
+        self._custom_price = None
         # Internal rows: [raw English keys, exact typed word,
         # dictionary word, ...] -- Bangla rows stay Unicode;
         # display_suggestions() encodes for ANSI mode.
@@ -196,6 +219,16 @@ class KeyboardController:
             return self.set_mode("bijoy_unicode")
         return None
 
+    def cycle_mode(self):
+        """Next enabled mode in order (toolbar mode-label click,
+        v2.1.2): English -> Bijoy Unicode -> Bijoy ANSI ->
+        Probhat/Phonetic when enabled -> wrap to English."""
+        modes = self.enabled_modes
+        if self.mode not in modes:
+            return self.set_mode(modes[0])
+        return self.set_mode(modes[(modes.index(self.mode) + 1)
+                                   % len(modes)])
+
     def toggle(self):
         target = self.last_bangla
         if target not in self.enabled_modes:
@@ -217,9 +250,144 @@ class KeyboardController:
 
     def _clear_suggestions(self):
         self.current_suggestions = []
+        self.current_custom = []
+        self._custom_price = None
         self.suggestion_highlight = 0
         self._suggestions_dismissed = False
         self._sequence_popup = False
+
+    def _custom_rows(self, typed, raw):
+        """(names, entries) for rows 3-5 in custom mode."""
+        if not self.custom_enabled or self.custom_store is None:
+            return [], []
+        try:
+            entries = self.custom_store.match(typed, raw, limit=3)
+        except Exception:
+            entries = []
+        return [e["name"] for e in entries], list(entries)
+
+    def _price_rows(self, seq_rendered, seq_unicode, seq_raw):
+        """Price-override popup rows, or None.
+
+        Two typed forms name a saved entry that contains a
+        product price and give the new amount:
+          "প্রাইস ২৮০০" / "প্রাইস 2800"  (name, space, amount)
+          "প্রা১২০০" / "প্রাইস1200"      (name prefix + amount,
+                                          no space, v2.1.3)
+        Rows: raw keys, exact typed text, then the matching
+        saved messages hinted with the new price; the first
+        saved row is highlighted so Tab inserts it with the
+        price swapped.  Frequently used messages rank first
+        (v2.1.3).  No amount / no priced match -> None, and the
+        normal popup (rows 1-2 unconditional) takes over, so
+        ordinary typing and digit rows are unaffected."""
+        if not self.custom_enabled or self.custom_store is None:
+            return None
+        entries = getattr(self.custom_store, "entries", None) or []
+        priced = [e for e in entries if _custom.has_price(e["text"])]
+        if not priced:
+            return None
+
+        def rendered(name):
+            if self.mode == "bijoy_ansi":
+                from converter import unicode_to_bijoy
+                return unicode_to_bijoy(name)
+            return name
+
+        def usage_key(item):
+            entry, _n, exact_rank = item
+            rank = getattr(self.custom_store, "usage_rank", None)
+            count, last = rank(entry["name"]) if rank else (0, 0.0)
+            return (exact_rank, -count, -last)
+
+        amount = _custom.parse_amount(seq_unicode)
+        found = []          # [(entry, replace_chars, exact_rank)]
+        row2 = None
+        if amount is not None:
+            # "<name> <amount>": amount is the current chunk, the
+            # word(s) before the space name the saved entry.
+            emitted = self.engine.emitted
+            if not emitted.endswith(seq_rendered):
+                return None
+            before = emitted[:-len(seq_rendered)]
+            if not before.endswith(" "):
+                return None
+            before = before[:-1]
+            for entry in priced:
+                rend = rendered(entry["name"])
+                if before == rend or before.endswith(" " + rend):
+                    found.append((entry,
+                                  len(rend) + 1 + len(seq_rendered), 0))
+            if not found:
+                # Typed name is a prefix of the saved name
+                # ("সামার ১২০০" -> সামার ফুড, "প্রা ১২০০" -> প্রাইস).
+                typed = before.rsplit(" ", 1)[-1] \
+                    if " " in before else before
+                if self.mode == "bijoy_ansi":
+                    from converter import bijoy_to_unicode
+                    typed_unicode = bijoy_to_unicode(typed)
+                else:
+                    typed_unicode = typed
+                if len(typed_unicode) >= 2:
+                    for entry in priced:
+                        if entry["name"].startswith(typed_unicode) \
+                                and entry["name"] != typed_unicode:
+                            found.append(
+                                (entry,
+                                 len(typed) + 1 + len(seq_rendered), 1))
+            row2 = _custom.to_bangla_digits(amount)
+        else:
+            # "<prefix><amount>" with no space (প্রা১২০০): the
+            # whole chunk is name-prefix immediately followed by
+            # digits.  Prefix needs at least 2 characters; only
+            # priced entries match, so a digit suffix on an
+            # ordinary word never hijacks the popup.
+            m = re.match(r"^(.+?)([০-৯0-9][০-৯0-9,]*)$",
+                         seq_unicode or "")
+            if not m:
+                return None
+            prefix, digits = m.group(1), m.group(2)
+            amount = _custom.parse_amount(digits)
+            if amount is None or len(prefix) < 2 \
+                    or prefix.endswith(" "):
+                return None
+            compact = prefix.replace(" ", "")
+            for entry in priced:
+                name = entry["name"]
+                if name == prefix or name.replace(" ", "") == compact:
+                    found.append((entry, len(seq_rendered), 0))
+                elif name.startswith(prefix) \
+                        or name.replace(" ", "").startswith(compact):
+                    found.append((entry, len(seq_rendered), 1))
+            if not found and seq_raw:
+                # English-named entry typed by its raw keys
+                # ("price1200" in a Bangla mode).
+                m2 = re.match(r"^([A-Za-z][A-Za-z ]*?)([0-9][0-9,]*)$",
+                              seq_raw)
+                if m2 and len(m2.group(1).strip()) >= 2:
+                    raw_prefix = m2.group(1).strip().casefold()
+                    for entry in priced:
+                        name = entry["name"].casefold()
+                        if name == raw_prefix:
+                            found.append((entry, len(seq_rendered), 0))
+                        elif name.startswith(raw_prefix):
+                            found.append((entry, len(seq_rendered), 1))
+            row2 = seq_unicode
+        if not found:
+            return None
+        found.sort(key=usage_key)
+        found = found[:3]
+        bangla = _custom.to_bangla_digits(amount)
+        self.current_custom = [
+            dict(entry, _price_amount=amount, _replace_chars=n)
+            for entry, n, _r in found]
+        self._custom_price = (amount, found[0][1])
+        self.current_suggestions = [seq_raw or seq_unicode, row2] + [
+            f"{entry['name']} — {bangla} টাকা"
+            for entry, _n, _r in found]
+        self.suggestion_highlight = 2
+        self._sequence_popup = False
+        return self.current_suggestions
 
     def _update_suggestions(self):
         """Rebuild the 5-row popup for the word being typed.
@@ -238,20 +406,22 @@ class KeyboardController:
         sequences and pure digits show rows 1-2 only.  The popup
         closes only at a boundary (space/enter/tab), on Esc, or
         when the sequence is backspaced away entirely."""
-        if (not self.suggestions_enabled or self.suggester is None
+        if (not self.suggestions_enabled
+                or (self.suggester is None and not self.custom_enabled)
                 or self.mode == "english" or self._suggestions_dismissed):
-            self.current_suggestions = []
-            self.suggestion_highlight = 0
-            self._sequence_popup = False
+            dismissed = self._suggestions_dismissed
+            self._clear_suggestions()
+            self._suggestions_dismissed = dismissed
             return self.current_suggestions
         seq_rendered, seq_unicode, seq_raw = \
             self.engine.current_sequence()
         if not seq_rendered:
             # Nothing typed in this chunk (start / after boundary).
-            self.current_suggestions = []
-            self.suggestion_highlight = 0
-            self._sequence_popup = False
+            self._clear_suggestions()
             return self.current_suggestions
+        if self._price_rows(seq_rendered, seq_unicode, seq_raw):
+            return self.current_suggestions
+        self._custom_price = None
         segment, prefix = self.engine.current_word()
         # Symbol sequence?  The word segment stops at punctuation,
         # so any chunk whose segment is shorter than the whole
@@ -265,8 +435,10 @@ class KeyboardController:
                 or (ch.isascii() and ch.isalpha())
                 for ch in seq_unicode):
             self._sequence_popup = True
+            names, self.current_custom = self._custom_rows(
+                seq_unicode, seq_raw)
             self.current_suggestions = [seq_raw or seq_unicode,
-                                        seq_unicode]
+                                        seq_unicode] + names
             self.suggestion_highlight = 1   # typed sequence selected
             return self.current_suggestions
         self._sequence_popup = False
@@ -278,14 +450,14 @@ class KeyboardController:
             if not (raw and raw.isascii() and raw.isdigit()):
                 raw = "".join(str(_BANGLA_DIGITS.index(ch))
                               for ch in prefix)
-            self.current_suggestions = [raw, prefix]
+            names, self.current_custom = self._custom_rows(prefix, raw)
+            self.current_suggestions = [raw, prefix] + names
             self.suggestion_highlight = 1
             return self.current_suggestions
         if not segment:
             # No active typed word (after space/punctuation):
             # nothing to show rows 1-2 for.
-            self.current_suggestions = []
-            self.suggestion_highlight = 0
+            self._clear_suggestions()
             return self.current_suggestions
         # The exact typed word for row 2.  Normally the Unicode
         # prefix; for a lone pending kar/hasant the prefix is
@@ -298,12 +470,22 @@ class KeyboardController:
                 typed = bijoy_to_unicode(segment) or segment
             else:
                 typed = segment
-        words = []
-        if _has_bangla_letter(prefix):
-            words = [w for w in self.suggester.suggest(prefix, limit=3)
-                     if w != prefix]
         raw = self.engine.current_word_raw_keys() or typed
-        self.current_suggestions = [raw, typed] + words[:3]
+        if self.custom_enabled:
+            # Dictionary OFF (Ehasan v2.1.0): rows 3-5 are his own
+            # saved suggestions matching the typed name.  Matching
+            # runs on the typed Bangla AND the raw keys, and also
+            # for a lone kar (typed fallback), so rows 1-2 plus a
+            # match can show from the very first keystroke.
+            names, self.current_custom = self._custom_rows(typed, raw)
+            self.current_suggestions = [raw, typed] + names
+        else:
+            self.current_custom = []
+            words = []
+            if _has_bangla_letter(prefix):
+                words = [w for w in self.suggester.suggest(prefix, limit=3)
+                         if w != prefix]
+            self.current_suggestions = [raw, typed] + words[:3]
         self.suggestion_highlight = 1   # typed word selected
         return self.current_suggestions
 
@@ -315,8 +497,12 @@ class KeyboardController:
         ANSI-encoded in Bijoy ANSI mode."""
         if not self.current_suggestions:
             return []
-        if self._digit_popup or self._sequence_popup \
+        if self.custom_enabled or self._digit_popup \
+                or self._sequence_popup \
                 or len(self.current_suggestions) == 2:
+            # Custom mode rows show exactly as saved (names may be
+            # English/mixed; ANSI-encoding them would corrupt the
+            # name, and the inserted text is exact anyway).
             # Any 2-row popup (digits, symbol sequence, or a word
             # with no dictionary match): row 2 must SHOW the
             # Bangla text even in ANSI mode -- encoding (ঢ#০)
@@ -365,6 +551,17 @@ class KeyboardController:
         if not (0 <= index < len(self.current_suggestions)):
             return None
         self.suggestion_highlight = index
+        if self._custom_entry(index) is not None:
+            # Custom row: highlight only.  Live-replacing the
+            # typed word with a whole saved message on every
+            # arrow press would thrash the document (and a chat
+            # box); Tab/click inserts it.  Any row-1 preview on
+            # screen is restored to the typed word first.
+            jobs = []
+            diff = self.engine.restore_preview()
+            if diff and diff != (0, ""):
+                jobs.append(_diff_job(diff))
+            return self._decision(True, jobs)
         word = self.current_suggestions[index]
         diff = self.engine.preview_word(
             word, literal=(index == 0),
@@ -381,6 +578,27 @@ class KeyboardController:
             jobs.append(_diff_job(diff))
         self._clear_suggestions()
         self._suggestions_dismissed = True
+        return self._decision(True, jobs)
+
+    def _custom_entry(self, index):
+        """Saved entry behind popup row `index`, else None."""
+        if self.custom_enabled and index >= 2:
+            at = index - 2
+            if 0 <= at < len(self.current_custom):
+                return self.current_custom[at]
+        return None
+
+    def set_custom_enabled(self, enabled):
+        """Settings toggle for আমার নিজের সাজেশন.  Switching
+        either way closes the popup (restoring any preview) so
+        the next keystroke rebuilds rows in the new mode;
+        returns a decision to enqueue (may be empty)."""
+        self.custom_enabled = bool(enabled)
+        jobs = []
+        diff = self.engine.restore_preview()
+        if diff and diff != (0, ""):
+            jobs.append(_diff_job(diff))
+        self._clear_suggestions()
         return self._decision(True, jobs)
 
     def set_suggestions_enabled(self, enabled):
@@ -404,6 +622,47 @@ class KeyboardController:
             index = self.suggestion_highlight
         if not (0 <= index < len(self.current_suggestions)):
             return None
+        entry = self._custom_entry(index)
+        if entry is not None:
+            # Insert the full saved text exactly (multiline
+            # preserved, no forced trailing space -- a saved
+            # message is finished text, and an extra space in a
+            # chat box is the user's to add).  One paste job
+            # inserts it instantly with line breaks intact, so
+            # a chat app never SENDS it line by line.
+            jobs = []
+            if self.engine.preview_active:
+                diff = self.engine.restore_preview()
+                if diff and diff != (0, ""):
+                    jobs.append(_diff_job(diff))
+            text = entry["text"]
+            replace_chars = None
+            if entry.get("_price_amount") is not None \
+                    and self._custom_price is not None:
+                text = _custom.apply_price_override(
+                    text, entry["_price_amount"])
+                replace_chars = entry.get("_replace_chars",
+                                          self._custom_price[1])
+            diff = self.engine.accept_text_exact(
+                text, whole_sequence=self._sequence_popup,
+                replace_chars=replace_chars)
+            if diff is not None:
+                # Usage ranking (v2.1.3): count the insertion so
+                # this message ranks first next time.
+                record = getattr(self.custom_store, "record_use", None)
+                if record is not None:
+                    try:
+                        record(entry["name"])
+                    except Exception:
+                        pass
+            self._clear_suggestions()
+            if diff is None:
+                return None
+            jobs.append(_exact_text_job(diff))
+            return {"suppress": True, "jobs": jobs, "mode": None,
+                    "suggestions": [], "suggestion_highlight": 0,
+                    "committed": None,
+                    "voice_toggle": False, "voice_cancel": False}
         # Row 1 is the raw English keystrokes; selecting it
         # inserts that English text (Ehasan: "প্রথম ইংলিশ
         # সাজেশন সিলেক্ট করলে ইংলিশই দেখাবে").
@@ -559,3 +818,13 @@ def _diff_job(diff):
     if text:
         jobs.append(("text", "".join(text)))
     return ("sequence", jobs)
+
+
+def _exact_text_job(diff):
+    """Diff for a saved custom message -> one ("paste", ...) job:
+    the worker deletes the typed word, then inserts the whole
+    message in one shot (clipboard Ctrl+V, batched SendInput
+    fallback -- fast_insert.py).  Char-by-char + Shift+Enter per
+    line took seconds on long messages (v2.1.1 speed fix)."""
+    backspaces, insert = diff
+    return ("paste", (backspaces, insert))

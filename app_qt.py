@@ -17,6 +17,8 @@ import threading
 import time
 import webbrowser
 
+import custom
+import phone_ocr
 import polish
 import updater
 import voice
@@ -33,8 +35,9 @@ from app import (autostart_enabled, detailed_error, load_settings,
                  log_app_error, save_settings, set_autostart, settings_path,
                  tray_image)
 
-from PySide6.QtCore import QObject, QPoint, QTimer, Qt, Signal
-from PySide6.QtGui import QFontDatabase, QIcon
+from PySide6.QtCore import (QBuffer, QIODevice, QObject, QPoint, QTimer,
+                            Qt, Signal)
+from PySide6.QtGui import QCursor, QFontDatabase, QIcon
 from PySide6.QtWidgets import (QApplication, QFileDialog, QMessageBox)
 
 import qt_windows as W
@@ -84,10 +87,17 @@ class KolomQtApp(QObject):
         self.user_words.deferred_save = True
         self.suggester = SuggestionEngine(
             load_words(), user_counts=self.user_words.counts)
+        # আমার নিজের সাজেশন (v2.1.0): first run seeds from the
+        # bundled custom_seed.json into the user file.
+        self.custom_store = custom.CustomSuggestions.load(os.path.join(
+            os.path.dirname(settings_path()), "custom_suggestions.json"))
         self.controller = KeyboardController(
             self.settings["mode"], enabled_modes=self.enabled_modes(),
             suggester=self.suggester,
-            suggestions_enabled=self.settings.get("suggestions_enabled", True))
+            suggestions_enabled=self.settings.get("suggestions_enabled", True),
+            custom_enabled=self.settings.get(
+                "custom_suggestions_enabled", False),
+            custom_store=self.custom_store)
         self.bridge = Bridge()
         self.bridge.event.connect(self._dispatch)
         self.events = Sink(self.bridge)
@@ -98,6 +108,10 @@ class KolomQtApp(QObject):
         self.context_menu = None
         self.indicator = None
         self.voice_pill = None
+        self.phone_button = None
+        self._phone_gate = phone_ocr.ClipboardImageGate()
+        self._phone_auto = phone_ocr.AutoCopyCoordinator()
+        self._phone_writing = False   # own auto-copy write guard
         self.popup = None
         self._popup_state = None
         self._popup_anchor = None
@@ -137,6 +151,13 @@ class KolomQtApp(QObject):
         self._upd_timer = QTimer(self)
         self._upd_timer.setInterval(3600 * 1000)
         self._upd_timer.timeout.connect(self._auto_update_tick)
+        self._clip_timer = QTimer(self)
+        self._clip_timer.setSingleShot(True)
+        self._clip_timer.setInterval(300)      # debounce copy bursts
+        self._clip_timer.timeout.connect(self._clipboard_check)
+        self._phone_hide_timer = QTimer(self)
+        self._phone_hide_timer.setSingleShot(True)
+        self._phone_hide_timer.timeout.connect(self._hide_phone_button)
 
     # -- setup -------------------------------------------------------------
     @staticmethod
@@ -182,6 +203,11 @@ class KolomQtApp(QObject):
         threading.Thread(target=self._run_tray, daemon=True,
                          name="kolom-tray").start()
         self._app_timer.start()
+        try:
+            self.qapp.clipboard().dataChanged.connect(
+                self._clipboard_changed)
+        except Exception:
+            pass
         QTimer.singleShot(20000, self._auto_update_tick)
         self._upd_timer.start()
         if self.settings.get("topbar", True):
@@ -295,6 +321,8 @@ class KolomQtApp(QObject):
             self.on_mode_changed(payload)
         elif kind == "commit":
             self.user_words.learn(payload)
+        elif kind == "phone_found":
+            self._phone_found(payload)
         elif kind == "mouse_click":
             self._on_mouse_click(*payload)
         elif kind == "open":
@@ -370,13 +398,17 @@ class KolomQtApp(QObject):
             self._popup_applied = None
             return
         highlight = max(0, min(highlight, len(words) - 1))
-        ansi = self.controller.mode == "bijoy_ansi"
+        # Custom rows paint in the normal font even in ANSI mode
+        # (names show exactly as saved, not SutonnyMJ glyphs).
+        ansi = (self.controller.mode == "bijoy_ansi"
+                and not self.controller.custom_enabled)
         state = (tuple(words), highlight, ansi)
         if state == self._popup_state and pop.isVisible():
             return
         self._popup_state = state
-        learned = {i for i, w in enumerate(words)
-                   if i > 0 and self.user_words.is_learned(w)}
+        learned = set() if self.controller.custom_enabled else {
+            i for i, w in enumerate(words)
+            if i > 0 and self.user_words.is_learned(w)}
         first = not pop.isVisible()
         pop.set_content(words, highlight, learned, ansi)
         self._place_popup(first)
@@ -506,6 +538,13 @@ class KolomQtApp(QObject):
         self.controller.set_mode(mode)
         self.on_mode_changed(mode)
 
+    def cycle_mode(self):
+        # Toolbar mode-label click (v2.1.2): next enabled mode.
+        self._hide_menus()
+        mode = self.controller.cycle_mode()
+        if mode:
+            self.on_mode_changed(mode)
+
     def set_optional(self, key, on):
         self.settings[key] = bool(on)
         self.save()
@@ -543,6 +582,7 @@ class KolomQtApp(QObject):
         if self.topbar is None:
             tb = qt_ui.TopBar(mini=bool(self.settings.get("topbar_mini", False)))
             tb.dropdown.connect(self.toggle_dropdown)
+            tb.cycle_mode.connect(self.cycle_mode)
             tb.action.connect(self._topbar_action)
             tb.context.connect(self.show_context_menu)
             tb.moved.connect(self._topbar_moved)
@@ -634,7 +674,8 @@ class KolomQtApp(QObject):
 
     def _menu_esc_poll(self):
         visible = any(m is not None and m.isVisible()
-                      for m in (self.dropdown, self.context_menu))
+                      for m in (self.dropdown, self.context_menu,
+                                self.phone_button))
         if not visible:
             self._menu_timer.stop()
             return
@@ -642,6 +683,7 @@ class KolomQtApp(QObject):
             import ctypes
             if ctypes.WinDLL("user32").GetAsyncKeyState(0x1B) & 0x8000:
                 self._hide_menus()
+                self._hide_phone_button()
         except Exception:
             pass
 
@@ -767,6 +809,109 @@ class KolomQtApp(QObject):
         set_autostart(bool(on))
         self.refresh_tray()
 
+
+    # -- ছবি থেকে ফোন নাম্বার (v2.1.6 অটো-কপি) -------------------
+    def set_phone_ocr(self, on):
+        self.settings["phone_ocr_enabled"] = bool(on)
+        self.save()
+        if not on:
+            self._hide_phone_button()
+
+    def _clipboard_changed(self):
+        # Own auto-copy write: never retrigger OCR (loop guard).
+        if self._phone_writing:
+            return
+        if self.settings.get("phone_ocr_enabled", True):
+            self._clip_timer.start()
+
+    def _clipboard_check(self):
+        """New clipboard image -> OCR off-thread -> auto-copy.
+        Own writes (fast-paste text / auto-copied number) are
+        text, never images; fast-paste restore only fires while
+        its own text is still on the clipboard, so an auto-copied
+        number is never clobbered by it."""
+        if not self.settings.get("phone_ocr_enabled", True):
+            return
+        try:
+            mime = self.qapp.clipboard().mimeData()
+            if mime is None or not mime.hasImage():
+                self._phone_gate.note_non_image()
+                return
+            image = self.qapp.clipboard().image()
+            if image is None or image.isNull():
+                return
+            buf = QBuffer()
+            buf.open(QIODevice.WriteOnly)
+            image.save(buf, "PNG")
+            png = bytes(buf.data())
+            buf.close()
+        except Exception:
+            return
+        if not self._phone_gate.accept(png):
+            return
+        if self._phone_auto.begin(png):
+            self._start_phone_ocr(png)
+        # else: queued — copying another image mid-OCR updates it
+
+    def _start_phone_ocr(self, png):
+        def work():
+            phone = None
+            try:
+                phone = phone_ocr.phone_from_png(png)
+            except Exception:
+                phone = None
+            pending = self._phone_auto.finish()
+            if phone:
+                self.events.put(("phone_found", phone))
+            if pending:
+                self._start_phone_ocr(pending)
+
+        threading.Thread(target=work, daemon=True,
+                         name="kolom-phone-ocr").start()
+
+    def _phone_found(self, phone):
+        """Number found: copy it NOW (no second click), then show
+        the confirmation popup with the number."""
+        if not phone or not self.settings.get("phone_ocr_enabled", True):
+            return
+        self._phone_auto.note_own_write(phone)
+        self._phone_writing = True
+        try:
+            self.qapp.clipboard().setText(phone)
+        except Exception:
+            return
+        finally:
+            # dataChanged fires synchronously on Windows; release
+            # the guard next tick either way.
+            QTimer.singleShot(
+                0, lambda: setattr(self, "_phone_writing", False))
+        self._show_phone_popup(phone)
+
+    def _show_phone_popup(self, phone):
+        if self.phone_button is None:
+            self.phone_button = qt_ui.PhoneCopiedPopup()
+            self.phone_button.clicked.connect(self._hide_phone_button)
+        btn = self.phone_button
+        btn.set_phone(phone)
+        # Bottom-right of the cursor's screen, above the taskbar —
+        # visible but never covering the chat being read.
+        screen = self.qapp.screenAt(QCursor.pos()) \
+            or self.qapp.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            x = geo.right() - btn.width() - 18
+            y = geo.bottom() - btn.height() - 18
+        else:
+            x, y = 40, 40
+        btn.show_at(x, y)
+        self._phone_hide_timer.start(3500)
+        self._menu_timer.start()      # Esc dismiss poll
+
+    def _hide_phone_button(self):
+        self._phone_hide_timer.stop()
+        if self.phone_button is not None:
+            self.phone_button.hide()
+
     def set_suggestions(self, on):
         self.settings["suggestions_enabled"] = bool(on)
         self.save()
@@ -775,6 +920,78 @@ class KolomQtApp(QObject):
             if decision.get("jobs") and self.hook is not None:
                 self.hook.enqueue(decision)
             self.show_suggestions([])
+
+    def set_custom_mode(self, on):
+        """আমার নিজের সাজেশন toggle: dictionary rows off, saved
+        suggestions on (or back).  Popup closes either way."""
+        self.settings["custom_suggestions_enabled"] = bool(on)
+        self.save()
+        decision = self.controller.set_custom_enabled(bool(on))
+        if decision.get("jobs") and self.hook is not None:
+            self.hook.enqueue(decision)
+        self.show_suggestions([])
+
+    # -- আমার নিজের সাজেশন CRUD (settings page calls these) -------------
+    def custom_save(self, index, name, text):
+        """Add (index None) or update; returns saved index or None
+        after warning with the reason."""
+        try:
+            if index is None:
+                return self.custom_store.add(name, text)
+            return self.custom_store.update(index, name, text)
+        except ValueError as exc:
+            self.warn(str(exc))
+            return None
+
+    def custom_delete(self, index):
+        entry = self.custom_store.entries[index] \
+            if 0 <= index < len(self.custom_store.entries) else None
+        if entry is None:
+            return False
+        if not self.ask(f"“{entry['name']}” সাজেশনটি মুছে ফেলবেন?"):
+            return False
+        return self.custom_store.delete(index)
+
+    def export_custom(self):
+        path, _ = QFileDialog.getSaveFileName(
+            None, "আমার সাজেশন এক্সপোর্ট", "kolom-custom-suggestions.json",
+            "JSON (*.json)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(custom.export_payload(
+                    self.custom_store.entries, APP_VERSION),
+                    fh, ensure_ascii=False, indent=2)
+            self.info(f"{self.bn(len(self.custom_store.entries))}টি "
+                      "সাজেশন এক্সপোর্ট হয়েছে।\n" + path)
+        except Exception as exc:
+            self.error(detailed_error(
+                "এক্সপোর্ট করা যায়নি।", exc,
+                log_app_error("custom export failed", exc)))
+
+    def import_custom(self):
+        """Merge an exported/seed file: same name updates, new
+        names append.  Returns True if the list changed."""
+        path, _ = QFileDialog.getOpenFileName(
+            None, "আমার সাজেশন ইমপোর্ট", "", "JSON (*.json)")
+        if not path:
+            return False
+        try:
+            with open(path, encoding="utf-8") as fh:
+                entries = custom.parse_import(fh.read())
+        except ValueError as exc:
+            self.error(str(exc))
+            return False
+        except Exception as exc:
+            self.error(detailed_error(
+                "ইমপোর্ট করা যায়নি।", exc,
+                log_app_error("custom import failed", exc)))
+            return False
+        added, updated = self.custom_store.import_entries(entries)
+        self.info(f"ইমপোর্ট হয়েছে: নতুন {self.bn(added)}টি, "
+                  f"হালনাগাদ {self.bn(updated)}টি।")
+        return bool(added or updated)
 
     def set_voice_enabled(self, on):
         self.settings["voice_enabled"] = bool(on)
@@ -825,6 +1042,8 @@ class KolomQtApp(QObject):
         self.controller.set_enabled_modes(self.enabled_modes())
         self.controller.set_suggestions_enabled(
             self.settings.get("suggestions_enabled", True))
+        self.controller.set_custom_enabled(
+            self.settings.get("custom_suggestions_enabled", False))
         self.controller.set_mode(self.settings["mode"])
         self.set_theme(self.settings.get("theme", "light"))
         self.on_mode_changed(self.controller.mode, remember=False)
