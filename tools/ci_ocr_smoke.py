@@ -19,12 +19,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 import phone_ocr
 
 PHONE = "01823881186"
+ORDER_ID = "BS12263794751517"
 
 
 def make_image(path, dark):
     from PIL import Image, ImageDraw, ImageFont
     bg, fg = ("#0a1620", "white") if dark else ("white", "black")
-    img = Image.new("RGB", (1200, 400), bg)
+    img = Image.new("RGB", (1400, 430), bg)
     draw = ImageDraw.Draw(img)
     try:
         font = ImageFont.truetype("arial.ttf", 64)
@@ -32,6 +33,7 @@ def make_image(path, dark):
         font = ImageFont.load_default()
     draw.text((60, 60), "Thanks for your order", fill=fg, font=font)
     draw.text((60, 180), f"Phone: {PHONE}", fill=fg, font=font)
+    draw.text((60, 290), f"Order Number: {ORDER_ID}", fill=fg, font=font)
     img.save(path)
 
 
@@ -49,8 +51,13 @@ def main():
         make_image(path, dark)
         text = phone_ocr.ocr_with_tesseract(path)
         phone = phone_ocr.extract_phone(text)
+        order_id = phone_ocr.extract_order_id(text)
         print(f"dark={dark} OCR text:", repr(text))
-        print(f"dark={dark} extracted:", phone)
+        print(f"dark={dark} extracted:", phone, order_id)
+        if order_id != ORDER_ID:
+            print(f"FAIL: bundled Tesseract did not read order ID "
+                  f"{ORDER_ID} from {'dark' if dark else 'light'} image")
+            ok = False
         if phone != PHONE:
             print(f"FAIL: bundled Tesseract did not read {PHONE} "
                   f"from {'dark' if dark else 'light'} image")
