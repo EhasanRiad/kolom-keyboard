@@ -1011,8 +1011,11 @@ class CompositionEngine:
             segment, _prefix = self.current_word()
         if not segment:
             return None
-        old = self.emitted
-        new = old[:len(old) - len(segment)] + text
-        diff = compute_diff(old, new)
+        # Exact replacement (v2.1.3): delete the whole typed
+        # segment and paste the full text.  A trimmed diff
+        # (common prefix kept, e.g. প্রা১২০০ -> প্রাইস ১২০০...)
+        # would rely on per-codepoint Backspace in the target
+        # app, which deletes grapheme clusters instead.
+        diff = (len(segment), text)
         self.reset()
         return diff

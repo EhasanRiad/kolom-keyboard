@@ -178,6 +178,13 @@ class SuggestionPopup(FloatingWidget):
         return self.CARD_W + m, self.card_height() + m
 
     def set_content(self, words, active, learned=(), ansi=False):
+        # Smoothness (v2.1.3): identical content = no redraw,
+        # no animation restart, however fast the typing is.
+        if (list(words) == self.words and ansi == self.ansi
+                and set(learned) == self.learned
+                and self.active == max(0, min(active, len(words) - 1))
+                and self.isVisible()):
+            return
         count_changed = len(words) != len(self.words)
         self.words = list(words)
         self.learned = set(learned)

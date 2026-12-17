@@ -28,11 +28,13 @@ Import also accepts a bare list of {name, text} objects and a plain
 {"নাম": "লেখা", ...} mapping, so hand-made files still load.
 """
 
+import functools
 import hashlib
 import json
 import re
 import os
 import sys
+import time
 
 from suggestions import normalize
 
@@ -286,10 +288,36 @@ def load_entries_file(path):
         return parse_entries(json.load(fh))
 
 
-def export_payload(entries, app_version="", seed_version=SEED_VERSION):
-    return {"app": "Kolom Keyboard", "kind": KIND,
-            "version": app_version, "seed_version": seed_version,
-            "entries": [dict(e) for e in entries]}
+def export_payload(entries, app_version="", seed_version=SEED_VERSION,
+                   usage=None):
+    payload = {"app": "Kolom Keyboard", "kind": KIND,
+               "version": app_version, "seed_version": seed_version,
+               "entries": [dict(e) for e in entries]}
+    if usage:
+        # v2.1.3 usage counts ride along in the user file only;
+        # settings export calls without usage, so exported files
+        # stay clean and older versions simply ignore the key.
+        payload["usage"] = usage
+    return payload
+
+
+def parse_usage(data):
+    """User-file usage metadata -> {name: {count, last}} (junk
+    rows dropped; absent in old files -> {})."""
+    raw = data.get("usage") if isinstance(data, dict) else None
+    usage = {}
+    if isinstance(raw, dict):
+        for name, row in raw.items():
+            if not isinstance(row, dict):
+                continue
+            try:
+                count = int(row.get("count", 0))
+                last = float(row.get("last", 0))
+            except (TypeError, ValueError):
+                continue
+            if count > 0:
+                usage[str(name)] = {"count": count, "last": last}
+    return usage
 
 
 def _text_hash(text):
@@ -368,6 +396,7 @@ def parse_amount(text):
     return value if 0 < value < 10000000 else None
 
 
+@functools.lru_cache(maxsize=512)
 def find_price(text):
     """(start, end, amount_str) of the template's product price,
     or None when the saved text has no price pattern."""
@@ -400,10 +429,13 @@ class CustomSuggestions:
     Every mutation saves immediately (the list is small -- hundreds
     of entries at most -- and settings edits must never be lost)."""
 
-    def __init__(self, path=None, entries=None, seed_version=SEED_VERSION):
+    def __init__(self, path=None, entries=None, seed_version=SEED_VERSION,
+                 usage=None):
         self.path = path
         self.entries = parse_entries(entries or [])
         self.seed_version = seed_version
+        self.usage = parse_usage({"usage": usage}) if usage else {}
+        self._match_names = None  # cached normalized names (smoothness)
 
     @classmethod
     def load(cls, path, seed=None):
@@ -427,10 +459,11 @@ class CustomSuggestions:
                     except Exception:
                         new_seed = []
                     if new_seed:
-                        store = cls(path, migrate_entries(entries, new_seed))
+                        store = cls(path, migrate_entries(entries, new_seed),
+                                    usage=parse_usage(data))
                         store.save()
                         return store
-                return cls(path, entries)
+                return cls(path, entries, usage=parse_usage(data))
             except Exception:
                 return cls(path, [])
         store = cls(path, [])
@@ -455,7 +488,8 @@ class CustomSuggestions:
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(export_payload(self.entries,
-                                     seed_version=self.seed_version), fh,
+                                     seed_version=self.seed_version,
+                                     usage=self.usage), fh,
                           ensure_ascii=False, indent=2)
             os.replace(tmp, self.path)  # atomic-ish
         except Exception:
@@ -486,6 +520,9 @@ class CustomSuggestions:
         if self._index_of(entry["name"], skip=index) is not None:
             raise ValueError(
                 f"“{entry['name']}” নামে সাজেশন আগেই আছে।")
+        old_name = self.entries[index]["name"]
+        if old_name != entry["name"] and old_name in self.usage:
+            self.usage[entry["name"]] = self.usage.pop(old_name)
         self.entries[index] = entry
         self.save()
         return index
@@ -493,6 +530,7 @@ class CustomSuggestions:
     def delete(self, index):
         if not (0 <= index < len(self.entries)):
             return False
+        self.usage.pop(self.entries[index]["name"], None)
         del self.entries[index]
         self.save()
         return True
@@ -523,6 +561,26 @@ class CustomSuggestions:
             self.save()
         return added, updated
 
+    # -- usage ranking (v2.1.3) ------------------------------------------
+    def record_use(self, name):
+        """Count one insertion of a saved message (Tab/click).
+        Persisted in the user file's usage metadata; frequently
+        used messages then rank first in the popup."""
+        key = str(name or "").strip()
+        if not key:
+            return
+        row = self.usage.setdefault(key, {"count": 0, "last": 0.0})
+        row["count"] += 1
+        row["last"] = time.time()
+        self.save()
+
+    def usage_rank(self, name):
+        """(count, last_used) for ranking; (0, 0.0) if never used."""
+        row = self.usage.get(str(name or ""))
+        if not row:
+            return (0, 0.0)
+        return (row.get("count", 0), row.get("last", 0.0))
+
     # -- popup matching ---------------------------------------------------
     def match(self, typed, raw="", limit=3):
         """Entries for the popup rows 3-5, best first.
@@ -542,10 +600,20 @@ class CustomSuggestions:
                 queries.append(q)
         if not queries or limit <= 0:
             return []
+        # Normalized names are cached (rebuilt only when the
+        # name list changes) so each keystroke stays cheap.
+        names_key = tuple(e["name"] for e in self.entries)
+        if self._match_names is None \
+                or self._match_names[0] != names_key:
+            prepared = []
+            for entry in self.entries:
+                name = normalize(entry["name"]).casefold()
+                words = name.replace("-", " ").replace("_", " ").split()
+                prepared.append((name, words))
+            self._match_names = (names_key, prepared)
         scored = []
         for order, entry in enumerate(self.entries):
-            name = normalize(entry["name"]).casefold()
-            words = name.replace("-", " ").replace("_", " ").split()
+            name, words = self._match_names[1][order]
             best = None
             for q in queries:
                 if name.startswith(q):
@@ -558,6 +626,7 @@ class CustomSuggestions:
                     continue
                 best = rank if best is None else min(best, rank)
             if best is not None:
-                scored.append((best, order, entry))
-        scored.sort(key=lambda item: (item[0], item[1]))
-        return [entry for _rank, _order, entry in scored[:limit]]
+                count, last = self.usage_rank(entry["name"])
+                scored.append((best, -count, -last, order, entry))
+        scored.sort(key=lambda item: item[:4])
+        return [entry for *_key, entry in scored[:limit]]

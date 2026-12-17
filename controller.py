@@ -45,6 +45,8 @@ A decision is a dict:
     voice_cancel: bool        Esc pressed while dictating (discard)
 """
 
+import re
+
 from engine import CompositionEngine, MODES, BANGLA_MODES
 import custom as _custom
 
@@ -267,26 +269,20 @@ class KeyboardController:
     def _price_rows(self, seq_rendered, seq_unicode, seq_raw):
         """Price-override popup rows, or None.
 
-        Typed "<saved name> <amount>" (প্রাইস ২৮০০ / প্রাইস 2800):
-        the current chunk is the amount and the word before the
-        space names a saved entry that contains a product price.
-        Rows: raw amount, Bangla amount, then the matching saved
-        messages hinted with the new price; the first saved row
-        is highlighted so Tab inserts it with the price swapped.
-        No amount typed -> normal custom matching (default
-        template price stays)."""
+        Two typed forms name a saved entry that contains a
+        product price and give the new amount:
+          "প্রাইস ২৮০০" / "প্রাইস 2800"  (name, space, amount)
+          "প্রা১২০০" / "প্রাইস1200"      (name prefix + amount,
+                                          no space, v2.1.3)
+        Rows: raw keys, exact typed text, then the matching
+        saved messages hinted with the new price; the first
+        saved row is highlighted so Tab inserts it with the
+        price swapped.  Frequently used messages rank first
+        (v2.1.3).  No amount / no priced match -> None, and the
+        normal popup (rows 1-2 unconditional) takes over, so
+        ordinary typing and digit rows are unaffected."""
         if not self.custom_enabled or self.custom_store is None:
             return None
-        amount = _custom.parse_amount(seq_unicode)
-        if amount is None:
-            return None
-        emitted = self.engine.emitted
-        if not emitted.endswith(seq_rendered):
-            return None
-        before = emitted[:-len(seq_rendered)]
-        if not before.endswith(" "):
-            return None
-        before = before[:-1]
         entries = getattr(self.custom_store, "entries", None) or []
         priced = [e for e in entries if _custom.has_price(e["text"])]
         if not priced:
@@ -298,38 +294,97 @@ class KeyboardController:
                 return unicode_to_bijoy(name)
             return name
 
-        exact, prefix = [], []
-        for entry in priced:
-            name = entry["name"]
-            rend = rendered(name)
-            if before == rend or before.endswith(" " + rend):
-                exact.append((entry, len(rend)))
-        if not exact:
-            # Typed name is a prefix of the saved name
-            # ("সামার ১২০০" -> সামার ফুড): the typed chunk before
-            # the space is the last word(s) of `before`.
-            typed = before.rsplit(" ", 1)[-1] if " " in before else before
-            if self.mode == "bijoy_ansi":
-                from converter import bijoy_to_unicode
-                typed_unicode = bijoy_to_unicode(typed)
-            else:
-                typed_unicode = typed
-            if len(typed_unicode) >= 2:
-                for entry in priced:
-                    if entry["name"].startswith(typed_unicode) \
-                            and entry["name"] != typed_unicode:
-                        prefix.append((entry, len(typed)))
-        found = exact or prefix
+        def usage_key(item):
+            entry, _n, exact_rank = item
+            rank = getattr(self.custom_store, "usage_rank", None)
+            count, last = rank(entry["name"]) if rank else (0, 0.0)
+            return (exact_rank, -count, -last)
+
+        amount = _custom.parse_amount(seq_unicode)
+        found = []          # [(entry, replace_chars, exact_rank)]
+        row2 = None
+        if amount is not None:
+            # "<name> <amount>": amount is the current chunk, the
+            # word(s) before the space name the saved entry.
+            emitted = self.engine.emitted
+            if not emitted.endswith(seq_rendered):
+                return None
+            before = emitted[:-len(seq_rendered)]
+            if not before.endswith(" "):
+                return None
+            before = before[:-1]
+            for entry in priced:
+                rend = rendered(entry["name"])
+                if before == rend or before.endswith(" " + rend):
+                    found.append((entry,
+                                  len(rend) + 1 + len(seq_rendered), 0))
+            if not found:
+                # Typed name is a prefix of the saved name
+                # ("সামার ১২০০" -> সামার ফুড, "প্রা ১২০০" -> প্রাইস).
+                typed = before.rsplit(" ", 1)[-1] \
+                    if " " in before else before
+                if self.mode == "bijoy_ansi":
+                    from converter import bijoy_to_unicode
+                    typed_unicode = bijoy_to_unicode(typed)
+                else:
+                    typed_unicode = typed
+                if len(typed_unicode) >= 2:
+                    for entry in priced:
+                        if entry["name"].startswith(typed_unicode) \
+                                and entry["name"] != typed_unicode:
+                            found.append(
+                                (entry,
+                                 len(typed) + 1 + len(seq_rendered), 1))
+            row2 = _custom.to_bangla_digits(amount)
+        else:
+            # "<prefix><amount>" with no space (প্রা১২০০): the
+            # whole chunk is name-prefix immediately followed by
+            # digits.  Prefix needs at least 2 characters; only
+            # priced entries match, so a digit suffix on an
+            # ordinary word never hijacks the popup.
+            m = re.match(r"^(.+?)([০-৯0-9][০-৯0-9,]*)$",
+                         seq_unicode or "")
+            if not m:
+                return None
+            prefix, digits = m.group(1), m.group(2)
+            amount = _custom.parse_amount(digits)
+            if amount is None or len(prefix) < 2 \
+                    or prefix.endswith(" "):
+                return None
+            compact = prefix.replace(" ", "")
+            for entry in priced:
+                name = entry["name"]
+                if name == prefix or name.replace(" ", "") == compact:
+                    found.append((entry, len(seq_rendered), 0))
+                elif name.startswith(prefix) \
+                        or name.replace(" ", "").startswith(compact):
+                    found.append((entry, len(seq_rendered), 1))
+            if not found and seq_raw:
+                # English-named entry typed by its raw keys
+                # ("price1200" in a Bangla mode).
+                m2 = re.match(r"^([A-Za-z][A-Za-z ]*?)([0-9][0-9,]*)$",
+                              seq_raw)
+                if m2 and len(m2.group(1).strip()) >= 2:
+                    raw_prefix = m2.group(1).strip().casefold()
+                    for entry in priced:
+                        name = entry["name"].casefold()
+                        if name == raw_prefix:
+                            found.append((entry, len(seq_rendered), 0))
+                        elif name.startswith(raw_prefix):
+                            found.append((entry, len(seq_rendered), 1))
+            row2 = seq_unicode
         if not found:
             return None
+        found.sort(key=usage_key)
         found = found[:3]
         bangla = _custom.to_bangla_digits(amount)
         self.current_custom = [
-            dict(entry, _price_amount=amount) for entry, _n in found]
-        self._custom_price = (
-            amount, found[0][1] + 1 + len(seq_rendered))
-        self.current_suggestions = [seq_raw or seq_unicode, bangla] + [
-            f"{entry['name']} — {bangla} টাকা" for entry, _n in found]
+            dict(entry, _price_amount=amount, _replace_chars=n)
+            for entry, n, _r in found]
+        self._custom_price = (amount, found[0][1])
+        self.current_suggestions = [seq_raw or seq_unicode, row2] + [
+            f"{entry['name']} — {bangla} টাকা"
+            for entry, _n, _r in found]
         self.suggestion_highlight = 2
         self._sequence_popup = False
         return self.current_suggestions
@@ -586,10 +641,20 @@ class KeyboardController:
                     and self._custom_price is not None:
                 text = _custom.apply_price_override(
                     text, entry["_price_amount"])
-                replace_chars = self._custom_price[1]
+                replace_chars = entry.get("_replace_chars",
+                                          self._custom_price[1])
             diff = self.engine.accept_text_exact(
                 text, whole_sequence=self._sequence_popup,
                 replace_chars=replace_chars)
+            if diff is not None:
+                # Usage ranking (v2.1.3): count the insertion so
+                # this message ranks first next time.
+                record = getattr(self.custom_store, "record_use", None)
+                if record is not None:
+                    try:
+                        record(entry["name"])
+                    except Exception:
+                        pass
             self._clear_suggestions()
             if diff is None:
                 return None
