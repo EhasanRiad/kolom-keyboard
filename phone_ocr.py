@@ -1,9 +1,11 @@
-"""ছবি থেকে ফোন নাম্বার (v2.1.4).
+"""ছবি থেকে ফোন নাম্বার (v2.1.5).
 
 User copies a customer screenshot (right-click Copy image /
 Win+Shift+S); Kolom watches the clipboard, OCRs the image OFFLINE
-with the Windows built-in OCR engine (Windows.Media.Ocr via
-PowerShell/WinRT, no internet, no bundled model), and if a
+with the Tesseract OCR engine BUNDLED with the app (v2.1.5:
+Windows.Media.Ocr read nothing on PCs without an OCR language
+pack, so it is now only the fallback; no internet either way),
+and if a
 Bangladeshi mobile number is found the UI shows one floating
 button "📞 01... কপি" — one click copies it.  No number, no
 button.  Order IDs are deliberately ignored.
@@ -13,6 +15,7 @@ platform-free and unit-tested; WinRT/PowerShell runs lazily and
 fails soft (log + no button) when OCR is unavailable.
 """
 
+import datetime
 import hashlib
 import os
 import re
@@ -106,6 +109,137 @@ class ClipboardImageGate:
 
 
 # ---------------------------------------------------------------------------
+# Bundled Tesseract (v2.1.5) — works on every PC, no language pack needed.
+# CI stages tesseract.exe + DLLs + tessdata/eng.traineddata into
+# tesseract-bundle/ and PyInstaller ships it as "tesseract/" in the exe.
+# ---------------------------------------------------------------------------
+
+def _candidate_tesseract_dirs():
+    dirs = []
+    env = os.environ.get("KOLOM_TESSERACT_DIR")
+    if env:
+        dirs.append(env)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        dirs.append(os.path.join(meipass, "tesseract"))
+    if getattr(sys, "frozen", False):
+        dirs.append(os.path.join(os.path.dirname(sys.executable),
+                                 "tesseract"))
+    here = os.path.dirname(os.path.abspath(__file__))
+    dirs.append(os.path.join(here, "tesseract-bundle"))
+    dirs.append(os.path.join(here, "tesseract"))
+    for base in (os.environ.get("ProgramFiles"),
+                 os.environ.get("ProgramFiles(x86)")):
+        if base:
+            dirs.append(os.path.join(base, "Tesseract-OCR"))
+    return dirs
+
+
+def find_tesseract():
+    """(exe_path, tessdata_dir) for bundled/system Tesseract, or None."""
+    for d in _candidate_tesseract_dirs():
+        exe = os.path.join(d, "tesseract.exe")
+        tessdata = os.path.join(d, "tessdata")
+        if os.path.isfile(exe) and os.path.isfile(
+                os.path.join(tessdata, "eng.traineddata")):
+            return exe, tessdata
+    return None
+
+
+def log_ocr(engine, text, phone=None):
+    """Append one diagnostic line to
+    %APPDATA%\\KolomKeyboard\\phone_ocr.log (never raises)."""
+    try:
+        base = os.environ.get("APPDATA") or tempfile.gettempdir()
+        folder = os.path.join(base, "KolomKeyboard")
+        os.makedirs(folder, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        snippet = " ".join((text or "").split())[:200]
+        with open(os.path.join(folder, "phone_ocr.log"), "a",
+                  encoding="utf-8") as fh:
+            fh.write(f"{stamp} engine={engine} phone={phone or '-'} "
+                     f"text={snippet!r}\n")
+    except Exception:
+        pass
+
+
+def _run_tesseract(exe, tessdata, path, runner, timeout,
+                   whitelist=None):
+    cmd = [exe, path, "stdout", "--tessdata-dir", tessdata,
+           "-l", "eng", "--psm", "6"]
+    if whitelist:
+        cmd += ["-c", f"tessedit_char_whitelist={whitelist}"]
+    try:
+        proc = runner(cmd, capture_output=True, text=True,
+                      encoding="utf-8", errors="replace",
+                      timeout=timeout,
+                      creationflags=getattr(subprocess,
+                                            "CREATE_NO_WINDOW", 0))
+    except Exception:
+        return ""
+    if getattr(proc, "returncode", 1) != 0:
+        return ""
+    return proc.stdout or ""
+
+
+def _image_variants(path):
+    """[original, inverted] temp paths (caller deletes extras).
+
+    Order screenshots are white text on a dark box, which
+    Tesseract reads badly; the inverted copy is black-on-white.
+    Upscaling small images helps too.  PIL missing -> original
+    only."""
+    variants = [path]
+    try:
+        from PIL import Image, ImageOps
+        img = Image.open(path).convert("RGB")
+        if max(img.size) < 1600:
+            scale = 1600 / max(img.size)
+            img = img.resize((int(img.width * scale),
+                              int(img.height * scale)))
+        for make in (lambda im: im, ImageOps.invert):
+            fd, tmp = tempfile.mkstemp(suffix=".png",
+                                       prefix="kolom-ocr-var-")
+            os.close(fd)
+            make(img).save(tmp)
+            variants.append(tmp)
+    except Exception:
+        pass
+    return variants
+
+
+def ocr_with_tesseract(path, runner=None, timeout=20):
+    """Bundled Tesseract OCR.  Plain pass first (keeps the Phone:
+    label) on original + inverted variants; if no phone is in
+    them, a digits-only whitelist pass — screenshots are noisy
+    and digits are all we need."""
+    found = find_tesseract()
+    if not found:
+        return ""
+    exe, tessdata = found
+    runner = runner or subprocess.run
+    variants = _image_variants(path)
+    best = ""
+    try:
+        for whitelist in (None, "0123456789+-"):
+            for variant in variants:
+                text = _run_tesseract(exe, tessdata, variant,
+                                      runner, timeout,
+                                      whitelist=whitelist)
+                if text and extract_phone(text):
+                    return text
+                if text and not best:
+                    best = text
+        return best
+    finally:
+        for variant in variants[1:]:
+            try:
+                os.unlink(variant)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
 # Windows.Media.Ocr via PowerShell (offline, built into Windows 10/11)
 # ---------------------------------------------------------------------------
 _PS_OCR = r"""
@@ -148,12 +282,7 @@ foreach ($line in $result.Lines) { Write-Output $line.Text }
 """
 
 
-def ocr_image_file(path, runner=None, timeout=20):
-    """OCR one image file with Windows.Media.Ocr.  Returns text
-    ('' when OCR is unavailable / fails — caller shows nothing)."""
-    if sys.platform != "win32" and runner is None:
-        return ""
-    runner = runner or subprocess.run
+def _ocr_windows(path, runner, timeout):
     try:
         proc = runner(
             ["powershell.exe", "-NoProfile", "-NonInteractive",
@@ -166,6 +295,31 @@ def ocr_image_file(path, runner=None, timeout=20):
     if getattr(proc, "returncode", 1) != 0:
         return ""
     return proc.stdout or ""
+
+
+def ocr_image_file(path, runner=None, timeout=20):
+    """OCR one image file: bundled Tesseract first, Windows.Media.Ocr
+    fallback.  Returns text ('' when both fail — caller shows
+    nothing).  Every attempt is logged to phone_ocr.log."""
+    if sys.platform != "win32" and runner is None \
+            and not find_tesseract():
+        return ""
+    runner = runner or subprocess.run
+    text = ocr_with_tesseract(path, runner=runner, timeout=timeout)
+    if text:
+        log_ocr("tesseract", text, extract_phone(text))
+        if extract_phone(text):
+            return text
+    if sys.platform == "win32" or runner is not subprocess.run:
+        win = _ocr_windows(path, runner, timeout)
+        if win:
+            log_ocr("windows", win, extract_phone(win))
+            if extract_phone(win):
+                return win
+            return text or win
+    if not text:
+        log_ocr("none", "")
+    return text
 
 
 def ocr_png_bytes(png_bytes, ocr_file=None):
