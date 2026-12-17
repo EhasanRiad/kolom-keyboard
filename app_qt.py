@@ -18,6 +18,7 @@ import time
 import webbrowser
 
 import custom
+import phone_ocr
 import polish
 import updater
 import voice
@@ -34,8 +35,9 @@ from app import (autostart_enabled, detailed_error, load_settings,
                  log_app_error, save_settings, set_autostart, settings_path,
                  tray_image)
 
-from PySide6.QtCore import QObject, QPoint, QTimer, Qt, Signal
-from PySide6.QtGui import QFontDatabase, QIcon
+from PySide6.QtCore import (QBuffer, QIODevice, QObject, QPoint, QTimer,
+                            Qt, Signal)
+from PySide6.QtGui import QCursor, QFontDatabase, QIcon
 from PySide6.QtWidgets import (QApplication, QFileDialog, QMessageBox)
 
 import qt_windows as W
@@ -106,6 +108,9 @@ class KolomQtApp(QObject):
         self.context_menu = None
         self.indicator = None
         self.voice_pill = None
+        self.phone_button = None
+        self._phone_gate = phone_ocr.ClipboardImageGate()
+        self._phone_busy = False
         self.popup = None
         self._popup_state = None
         self._popup_anchor = None
@@ -145,6 +150,13 @@ class KolomQtApp(QObject):
         self._upd_timer = QTimer(self)
         self._upd_timer.setInterval(3600 * 1000)
         self._upd_timer.timeout.connect(self._auto_update_tick)
+        self._clip_timer = QTimer(self)
+        self._clip_timer.setSingleShot(True)
+        self._clip_timer.setInterval(300)      # debounce copy bursts
+        self._clip_timer.timeout.connect(self._clipboard_check)
+        self._phone_hide_timer = QTimer(self)
+        self._phone_hide_timer.setSingleShot(True)
+        self._phone_hide_timer.timeout.connect(self._hide_phone_button)
 
     # -- setup -------------------------------------------------------------
     @staticmethod
@@ -190,6 +202,11 @@ class KolomQtApp(QObject):
         threading.Thread(target=self._run_tray, daemon=True,
                          name="kolom-tray").start()
         self._app_timer.start()
+        try:
+            self.qapp.clipboard().dataChanged.connect(
+                self._clipboard_changed)
+        except Exception:
+            pass
         QTimer.singleShot(20000, self._auto_update_tick)
         self._upd_timer.start()
         if self.settings.get("topbar", True):
@@ -303,6 +320,8 @@ class KolomQtApp(QObject):
             self.on_mode_changed(payload)
         elif kind == "commit":
             self.user_words.learn(payload)
+        elif kind == "phone_found":
+            self._show_phone_button(payload)
         elif kind == "mouse_click":
             self._on_mouse_click(*payload)
         elif kind == "open":
@@ -654,7 +673,8 @@ class KolomQtApp(QObject):
 
     def _menu_esc_poll(self):
         visible = any(m is not None and m.isVisible()
-                      for m in (self.dropdown, self.context_menu))
+                      for m in (self.dropdown, self.context_menu,
+                                self.phone_button))
         if not visible:
             self._menu_timer.stop()
             return
@@ -662,6 +682,7 @@ class KolomQtApp(QObject):
             import ctypes
             if ctypes.WinDLL("user32").GetAsyncKeyState(0x1B) & 0x8000:
                 self._hide_menus()
+                self._hide_phone_button()
         except Exception:
             pass
 
@@ -786,6 +807,92 @@ class KolomQtApp(QObject):
     def set_autostart(self, on):
         set_autostart(bool(on))
         self.refresh_tray()
+
+
+    # -- ছবি থেকে ফোন নাম্বার (v2.1.4) --------------------------------
+    def set_phone_ocr(self, on):
+        self.settings["phone_ocr_enabled"] = bool(on)
+        self.save()
+        if not on:
+            self._hide_phone_button()
+
+    def _clipboard_changed(self):
+        if self.settings.get("phone_ocr_enabled", True):
+            self._clip_timer.start()
+
+    def _clipboard_check(self):
+        """New clipboard image -> OCR off-thread -> phone button.
+        Own writes (fast-paste / copied number) are text, ignored."""
+        if not self.settings.get("phone_ocr_enabled", True):
+            return
+        try:
+            mime = self.qapp.clipboard().mimeData()
+            if mime is None or not mime.hasImage():
+                self._phone_gate.note_non_image()
+                return
+            image = self.qapp.clipboard().image()
+            if image is None or image.isNull():
+                return
+            buf = QBuffer()
+            buf.open(QIODevice.WriteOnly)
+            image.save(buf, "PNG")
+            png = bytes(buf.data())
+            buf.close()
+        except Exception:
+            return
+        if self._phone_busy or not self._phone_gate.accept(png):
+            return
+        self._phone_busy = True
+
+        def work():
+            phone = None
+            try:
+                phone = phone_ocr.phone_from_png(png)
+            except Exception:
+                phone = None
+            self._phone_busy = False
+            if phone:
+                self.events.put(("phone_found", phone))
+
+        threading.Thread(target=work, daemon=True,
+                         name="kolom-phone-ocr").start()
+
+    def _show_phone_button(self, phone):
+        if not phone or not self.settings.get("phone_ocr_enabled", True):
+            return
+        if self.phone_button is None:
+            self.phone_button = qt_ui.PhoneCopyButton()
+            self.phone_button.clicked.connect(self._copy_phone)
+        btn = self.phone_button
+        btn.set_phone(phone)
+        pos = QCursor.pos()
+        x, y = pos.x() + 14, pos.y() + 18
+        screen = self.qapp.screenAt(pos) or self.qapp.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            x = max(geo.left(), min(x, geo.right() - btn.width()))
+            y = max(geo.top(), min(y, geo.bottom() - btn.height()))
+        btn.move(x, y)
+        btn.show_inactive()
+        btn.raise_()
+        self._phone_hide_timer.start(8000)
+        self._menu_timer.start()      # Esc dismiss poll
+
+    def _copy_phone(self):
+        btn = self.phone_button
+        if btn is None or not btn.phone:
+            return
+        try:
+            self.qapp.clipboard().setText(btn.phone)
+        except Exception:
+            return
+        btn.set_copied()
+        self._phone_hide_timer.start(900)
+
+    def _hide_phone_button(self):
+        self._phone_hide_timer.stop()
+        if self.phone_button is not None:
+            self.phone_button.hide()
 
     def set_suggestions(self, on):
         self.settings["suggestions_enabled"] = bool(on)

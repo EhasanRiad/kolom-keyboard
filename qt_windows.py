@@ -493,6 +493,14 @@ class SettingsWindow(BaseWindow):
                    "৫ সারির তালিকা · ↑↓ লেখা বদলাবে, Enter সেন্ড · শেখা শব্দে ★ চিহ্ন",
                    a.settings.get("suggestions_enabled", True), a.set_suggestions)
         lay.addWidget(card)
+        section(lay, "ছবি থেকে ফোন নাম্বার")
+        card, c = make_card()
+        switch_row(c, "ছবি কপি করলে ফোন নাম্বার",
+                   "স্ক্রিনশট কপি করলেই নাম্বারসহ বাটন ভাসবে, "
+                   "এক ক্লিকে কপি (অফলাইন OCR)",
+                   a.settings.get("phone_ocr_enabled", True),
+                   a.set_phone_ocr)
+        lay.addWidget(card)
         section(lay, "শেখা শব্দ", "আপনার বেশি লেখা শব্দ সাজেশনে সবার আগে আসে")
         card, c = make_card()
         self.learned = QListWidget()

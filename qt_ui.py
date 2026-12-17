@@ -717,3 +717,50 @@ class VoicePill(FloatingWidget):
     def mousePressEvent(self, e):
         if self._stop_rect.contains(e.position()):
             self.stop_clicked.emit()
+
+
+class PhoneCopyButton(FloatingWidget):
+    """v2.1.4: one floating button after copying a screenshot —
+    "📞 01823881186 কপি".  One click copies, then it confirms
+    briefly and disappears.  Never steals focus."""
+    clicked = Signal()
+    MARGIN = 12
+
+    def __init__(self):
+        super().__init__()
+        self.phone = ""
+        self.copied = False
+        self._rect = QRectF()
+        self.setFixedSize(280, 66)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_phone(self, phone):
+        self.phone = phone or ""
+        self.copied = False
+        from PySide6.QtGui import QFontMetrics
+        label = f"📞 {self.phone}  কপি"
+        w = QFontMetrics(ui_font(12, True)).horizontalAdvance(label) + 84
+        self.setFixedSize(max(240, min(380, w)), 66)
+        self.update()
+
+    def set_copied(self):
+        self.copied = True
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        m = self.MARGIN
+        rect = QRectF(m, m, self.width() - 2 * m, self.height() - 2 * m)
+        self._rect = rect
+        draw_card(p, rect, rect.height() / 2,
+                  fill=C("GREEN") if self.copied else C("CARD"),
+                  border=C("GREEN"))
+        p.setPen(QColor("white") if self.copied else C("GREEN"))
+        p.setFont(ui_font(12, True))
+        text = (f"✓ {self.phone} কপি হয়েছে" if self.copied
+                else f"📞 {self.phone}  কপি")
+        p.drawText(rect, Qt.AlignCenter, text)
+
+    def mousePressEvent(self, e):
+        if self._rect.contains(e.position()) and not self.copied:
+            self.clicked.emit()
