@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install dependencies + PyInstaller
-        run: pip install pyinstaller -r requirements.txt
+        run: pip install pyinstaller pefile -r requirements.txt
       # Bundled Tesseract OCR (v2.1.5): Windows.Media.Ocr read
       # nothing on PCs without an OCR language pack, so the
       # phone-copy button never appeared. Ship Tesseract inside
@@ -129,6 +129,13 @@ jobs:
             Write-Host 'eng.traineddata SHA256 MISMATCH'; exit 1
           }
           Copy-Item $eng (Join-Path $bundle 'tessdata')
+          # v2.1.7 size trim: keep only the DLLs tesseract.exe
+          # actually imports (closure incl. delay-load). Staging
+          # every *.dll (ffmpeg/ICU/curl/...) is what made the
+          # installer 178 MB. --version below + the OCR smoke
+          # test hard-fail if a needed DLL was trimmed.
+          python tools/trim_tesseract.py $bundle
+          if ($LASTEXITCODE -ne 0) { Write-Host "trim_tesseract exit $LASTEXITCODE"; exit 1 }
           foreach ($need in @('tesseract.exe','tessdata\eng.traineddata')) {
             if (-not (Test-Path (Join-Path $bundle $need))) {
               Write-Host "bundle missing $need"; exit 1
@@ -150,12 +157,19 @@ jobs:
           --collect-all sounddevice --collect-binaries sounddevice
           --collect-data sounddevice --hidden-import sounddevice
           --collect-data certifi --hidden-import certifi
-          --hidden-import numpy --hidden-import app_qt --hidden-import app --hidden-import fast_insert --hidden-import phone_ocr
+          --hidden-import numpy --hidden-import app_qt --hidden-import app --hidden-import fast_insert --hidden-import phone_ocr --hidden-import status_bridge
           --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick
           --exclude-module PySide6.QtQuickWidgets --exclude-module PySide6.QtNetwork
           --exclude-module PySide6.QtOpenGL --exclude-module PySide6.QtOpenGLWidgets
           --exclude-module PySide6.QtPdf --exclude-module PySide6.QtDBus
           --exclude-module PySide6.QtSql --exclude-module PySide6.QtTest
+          --exclude-module PySide6.QtSvg --exclude-module PySide6.QtSvgWidgets
+          --exclude-module PySide6.QtPrintSupport --exclude-module PySide6.QtXml
+          --exclude-module PySide6.QtMultimedia --exclude-module PySide6.QtMultimediaWidgets
+          --exclude-module PySide6.QtConcurrent --exclude-module PySide6.QtHelp
+          --exclude-module PySide6.QtUiTools
+          --exclude-module numpy.tests --exclude-module numpy.f2py
+          --exclude-module numpy.distutils
           --exclude-module tkinter.test main.py
       # Smoke tests on the built exe + live network + real voice model.
       # A failure here blocks the installer/release, not the user.
@@ -225,6 +239,9 @@ jobs:
           & $iscc "/DMyAppVersion=$version" kolom.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item dist-installer/KolomKeyboard-Setup.exe ./KolomKeyboard-Setup.exe -Force
+          $exeMb = (Get-Item dist/KolomKeyboard.exe).Length / 1MB
+          $setupMb = (Get-Item ./KolomKeyboard-Setup.exe).Length / 1MB
+          Write-Host ("SIZE REPORT: KolomKeyboard.exe {0:N1} MB, KolomKeyboard-Setup.exe {1:N1} MB" -f $exeMb, $setupMb)
       # REAL silent-install smoke: run the built Setup.exe exactly as
       # the update helper does (args from updater.installer_command,
       # incl. /LOG=<path>) plus /DIR=<temp>\KolomTest.  This is the
