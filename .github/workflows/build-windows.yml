@@ -21,12 +21,67 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies + PyInstaller
         run: pip install pyinstaller -r requirements.txt
+      # Bundled Tesseract OCR (v2.1.5): Windows.Media.Ocr read
+      # nothing on PCs without an OCR language pack, so the
+      # phone-copy button never appeared. Ship Tesseract inside
+      # the exe instead. Pinned UB Mannheim 5.4.0 installer,
+      # SHA-256 verified before use; only tesseract.exe + DLLs +
+      # eng.traineddata are staged (no training tools, no extra
+      # languages) to keep the installer small.
+      - name: Cache Tesseract installer
+        uses: actions/cache@v4
+        with:
+          path: tess-cache
+          key: tesseract-5.4.0.20240606-c885fff6998e0608
+      - name: Download + stage bundled Tesseract OCR
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/UB-Mannheim/tesseract/releases/download/v5.4.0.20240606/tesseract-ocr-w64-setup-5.4.0.20240606.exe'
+          $sha = 'c885fff6998e0608ba4bb8ab51436e1c6775c2bafc2559a19b423e18678b60c9'
+          New-Item -ItemType Directory -Force tess-cache | Out-Null
+          $setup = Join-Path $PWD 'tess-cache\tesseract-setup.exe'
+          if (-not (Test-Path $setup)) {
+            Invoke-WebRequest -Uri $url -OutFile $setup
+          }
+          $actual = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          Write-Host "tesseract installer sha256: $actual"
+          if ($actual -ne $sha) { Write-Host 'SHA256 MISMATCH'; exit 1 }
+          $installDir = Join-Path $PWD 'tess-install'
+          if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
+          # NSIS silent install; /D must be last and unquoted.
+          $proc = Start-Process -FilePath $setup -ArgumentList '/S',"/D=$installDir" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { Write-Host "tesseract setup exit $($proc.ExitCode)"; exit 1 }
+          $bundle = Join-Path $PWD 'tesseract-bundle'
+          if (Test-Path $bundle) { Remove-Item $bundle -Recurse -Force }
+          New-Item -ItemType Directory -Force (Join-Path $bundle 'tessdata') | Out-Null
+          Copy-Item (Join-Path $installDir 'tesseract.exe') $bundle
+          Copy-Item (Join-Path $installDir '*.dll') $bundle
+          # eng.traineddata: use tessdata_fast (4 MB vs ~15 MB best;
+          # digits/labels read the same), SHA-256 pinned.
+          $eng = Join-Path $PWD 'tess-cache\eng.traineddata'
+          if (-not (Test-Path $eng)) {
+            Invoke-WebRequest -Uri 'https://github.com/tesseract-ocr/tessdata_fast/raw/main/eng.traineddata' -OutFile $eng
+          }
+          $engSha = (Get-FileHash $eng -Algorithm SHA256).Hash.ToLower()
+          Write-Host "eng.traineddata sha256: $engSha"
+          if ($engSha -ne '7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2') {
+            Write-Host 'eng.traineddata SHA256 MISMATCH'; exit 1
+          }
+          Copy-Item $eng (Join-Path $bundle 'tessdata')
+          foreach ($need in @('tesseract.exe','tessdata\eng.traineddata')) {
+            if (-not (Test-Path (Join-Path $bundle $need))) {
+              Write-Host "bundle missing $need"; exit 1
+            }
+          }
+          $size = (Get-ChildItem $bundle -Recurse -File | Measure-Object Length -Sum).Sum
+          Write-Host ("tesseract bundle: {0:N1} MB, {1} files" -f ($size/1MB), (Get-ChildItem $bundle -Recurse -File).Count)
+          Get-ChildItem $bundle -Recurse -File | ForEach-Object { Write-Host ("  {0} {1:N1} MB" -f $_.FullName.Substring($bundle.Length+1), ($_.Length/1MB)) }
       - name: Run engine tests
         run: python -m unittest discover -s tests -v
       - name: Build KolomKeyboard.exe (onefile, windowed)
         run: >
           pyinstaller --onefile --windowed --name KolomKeyboard
-          --icon kolom.ico --add-data "kolom.ico;." --add-data "words_bn.txt;." --add-data "custom_seed.json;." --add-data "fonts;fonts"
+          --icon kolom.ico --add-data "kolom.ico;." --add-data "words_bn.txt;." --add-data "custom_seed.json;." --add-data "fonts;fonts" --add-data "tesseract-bundle;tesseract"
           --collect-all sherpa_onnx --collect-binaries sherpa_onnx
           --collect-data sherpa_onnx --hidden-import sherpa_onnx
           --collect-all sounddevice --collect-binaries sounddevice
@@ -68,8 +123,12 @@ jobs:
             if ($text -notlike "*$need*") { Write-Host "missing log line: $need"; exit 1 }
           }
           if (-not (Test-Path $marker)) { Write-Host 'handshake marker missing'; exit 1 }
-      - name: Smoke test Windows OCR phone extraction
+      # Hard fail (not warning): bundled Tesseract MUST read the
+      # phone number from generated light + dark images.
+      - name: Smoke test bundled Tesseract OCR phone extraction
         shell: pwsh
+        env:
+          KOLOM_TESSERACT_DIR: ${{ github.workspace }}\tesseract-bundle
         run: |
           python tools/ci_ocr_smoke.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -196,7 +255,12 @@ jobs:
 
           **ডাউনলোড:** নিচের ``KolomKeyboard-Setup.exe`` ইনস্টল করুন।
 
-          নতুন v2.1.4 — ছবি থেকে ফোন নাম্বার এক ক্লিকে কপি:
+          নতুন v2.1.5 — ছবি থেকে ফোন নাম্বার সব PC-তে চলবে:
+          - v2.1.4-এ Windows-এর OCR অনেক PC-তে কিছুই পড়তে
+            পারত না, বাটন আসত না। এখন অ্যাপের সাথেই নিজস্ব
+            OCR (Tesseract, অফলাইন) বান্ডল করা — স্ক্রিনশট
+            কপি করলেই "📞 নাম্বার কপি" বাটন, এক ক্লিকে কপি।
+          আগের v2.1.4 — ছবি থেকে ফোন নাম্বার এক ক্লিকে কপি:
           - কাস্টমারের স্ক্রিনশট কপি করুন (রাইট ক্লিক ->
             Copy image, বা Win+Shift+S): কলম ছবিটা
             অফলাইনে পড়ে ফোন নাম্বার পেলে ছোট বাটন
