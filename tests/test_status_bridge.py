@@ -1,4 +1,4 @@
-"""v2.1.7: status bridge (localhost), copied-text phone, order ID."""
+"""v2.1.7/v2.1.8: status bridge (localhost), copied-text phone, order ID."""
 
 import json
 import os
@@ -98,13 +98,76 @@ class CopiedTextTests(unittest.TestCase):
         self.assertIsNone(phone_from_copied_text(None))
 
     def test_gate_dedupe_and_rearm(self):
-        gate = ClipboardTextGate()
+        now = [1000.0]
+        gate = ClipboardTextGate(clock=lambda: now[0])
         self.assertEqual(gate.accept("নাম্বার 01823881186"), "01823881186")
         self.assertIsNone(gate.accept("নাম্বার 01823881186"))  # same again
-        self.assertIsNone(gate.accept("অন্য লেখা"))            # re-arms
-        self.assertEqual(gate.accept("নাম্বার 01823881186"), "01823881186")
+        self.assertIsNone(gate.accept("অন্য লেখা"))
+        # v2.1.8: intermediate text no longer re-arms the same
+        # phone inside 2 minutes (saved-message restore bug)
+        self.assertIsNone(gate.accept("নাম্বার 01823881186"))
         gate.note_other()
+        self.assertIsNone(gate.accept("নাম্বার 01823881186"))
+        now[0] += 121                       # window over: allowed
+        self.assertEqual(gate.accept("অন্য লেখা ২"), None)
         self.assertEqual(gate.accept("নাম্বার 01823881186"), "01823881186")
+        # a different phone is never suppressed
+        self.assertEqual(gate.accept("নাম্বার 01912345678"), "01912345678")
+
+    def test_saved_message_restore_never_republishes(self):
+        """v2.1.8 bug: copy number text -> insert saved message
+        (clipboard := message, paste, restore := number text)
+        -> Enter.  The restore must not publish again."""
+        import clipboard_guard
+        import fast_insert
+        now = [2000.0]
+        gate = ClipboardTextGate(clock=lambda: now[0])
+        copied = "আমার নাম্বার 01823881186"
+        self.assertEqual(gate.accept(copied), "01823881186")  # 1st: ok
+        gate.note_published("01823881186")
+
+        class Clip:
+            def __init__(self, text): self.text = text
+            def get_text(self): return self.text
+            def set_text(self, text): self.text = text
+
+        class Timer:
+            instances = []
+            def __init__(self, delay, fn):
+                self.fn, self.daemon = fn, False
+                Timer.instances.append(self)
+            def start(self): pass
+
+        clip = Clip(copied)
+        saved = "আসসালামু আলাইকুম স্যার, অর্ডার কনফার্ম হয়েছে।"
+        path = fast_insert.insert_text_fast(
+            saved, clipboard=clip, send_paste=lambda: None,
+            send_batch=lambda e: None, timer_factory=Timer)
+        self.assertEqual(path, "clipboard")
+        # watcher sees the saved message on the clipboard
+        self.assertIsNone(gate.accept(clip.text))
+        Timer.instances[0].fn()             # restore previous
+        self.assertEqual(clip.text, copied)
+        # watcher sees the restored number text: own write + the
+        # 2-minute suppression both block a republish
+        self.assertTrue(clipboard_guard.is_own_write(clip.text))
+        self.assertIsNone(gate.accept(clip.text))
+        # ... and again on the next saved message + Enter
+        fast_insert.insert_text_fast(
+            saved, clipboard=clip, send_paste=lambda: None,
+            send_batch=lambda e: None, timer_factory=Timer)
+        self.assertIsNone(gate.accept(clip.text))
+        Timer.instances[-1].fn()
+        self.assertIsNone(gate.accept(clip.text))
+
+    def test_image_publish_suppresses_text_restore(self):
+        now = [3000.0]
+        gate = ClipboardTextGate(clock=lambda: now[0])
+        gate.note_published("01823881186")          # image source
+        self.assertIsNone(gate.accept("01823881186"))   # restore
+        now[0] += 121
+        self.assertIsNone(gate.accept("অন্য"))
+        self.assertEqual(gate.accept("01823881186"), "01823881186")
 
     def test_gate_ignores_own_writes(self):
         gate = ClipboardTextGate()

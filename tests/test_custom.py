@@ -380,7 +380,7 @@ class SettingsAndWiringTest(unittest.TestCase):
 
     def test_version_and_workflow_seed_bundled(self):
         from version import APP_VERSION
-        self.assertEqual(APP_VERSION, "2.1.7")
+        self.assertEqual(APP_VERSION, "2.1.8")
         root = os.path.join(os.path.dirname(__file__), "..")
         with open(os.path.join(
                 root, ".github", "workflows", "build-windows.yml"),
