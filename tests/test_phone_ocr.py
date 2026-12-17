@@ -166,9 +166,11 @@ class AutoCopyTests(unittest.TestCase):
     """v2.1.6: copy image -> number auto-copied, popup confirms."""
 
     def test_popup_text(self):
-        title, number = phone_ocr.popup_lines("01823881186")
+        title, number, order, sub = phone_ocr.popup_lines("01823881186")
         self.assertEqual(title, "✓ নাম্বার কপি হয়েছে")
         self.assertEqual(number, "01823 881186")
+        self.assertIsNone(order)
+        self.assertIn("Ctrl+V", sub)
         self.assertEqual(phone_ocr.format_phone(""), "")
 
     def test_own_write_loop_guard(self):
@@ -209,7 +211,7 @@ class AutoCopyTests(unittest.TestCase):
         # Own write must not retrigger: it is text, gate re-arms
         # only for a genuinely new user image copy.
         self.assertTrue(coord.is_own_write(clipboard["text"]))
-        title, number = phone_ocr.popup_lines(phone)
+        title, number, _order, _sub = phone_ocr.popup_lines(phone)
         self.assertIn("কপি হয়েছে", title)
         self.assertIn("01823", number)
 
