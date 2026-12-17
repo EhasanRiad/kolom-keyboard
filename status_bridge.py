@@ -17,6 +17,8 @@ daemon thread.
 
 import hashlib
 import json
+import socket
+import sys
 import threading
 import time
 import uuid
@@ -142,6 +144,32 @@ def make_handler(store):
     return Handler
 
 
+class _BridgeHTTPServer(ThreadingHTTPServer):
+    """Exclusive bind: a second copy must fail, not share the port.
+
+    http.server defaults allow_reuse_address=1, which sets
+    SO_REUSEADDR.  On Linux that only skips TIME_WAIT, but on
+    Windows SO_REUSEADDR lets a second process bind the SAME
+    address:port and steal connections (CI run #41:
+    test_port_conflict_graceful got start() == True).  Turning
+    reuse off plus SO_EXCLUSIVEADDRUSE on win32 makes the
+    duplicate bind raise OSError on both platforms, which
+    start() already turns into a graceful log + False."""
+
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def server_bind(self):
+        if sys.platform == "win32" and hasattr(
+                socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
+
 class StatusBridgeServer:
     """Tiny loopback HTTP server in a daemon thread.
 
@@ -169,7 +197,7 @@ class StatusBridgeServer:
         if self._server is not None:
             return True
         try:
-            server = ThreadingHTTPServer(
+            server = _BridgeHTTPServer(
                 (self.host, self.port), make_handler(self.store))
         except OSError as exc:
             self._log(f"status bridge port {self.port} unavailable: "
