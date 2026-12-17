@@ -15,6 +15,8 @@ Win32 clipboard calls load lazily so Linux tests can import this.
 import threading
 import time
 
+import clipboard_guard
+
 VK_SHIFT = 0x10
 VK_RETURN = 0x0D
 VK_TAB = 0x09
@@ -151,6 +153,12 @@ def insert_text_fast(text, clipboard=None, send_paste=None,
         if clipboard is None:
             clipboard = Win32Clipboard()
         previous = clipboard.get_text()
+        # v2.1.8: gate BOTH own writes before they land, so the
+        # copied-text watcher never treats the saved message — or
+        # the restore of the previous clipboard (which may hold
+        # the customer's phone number) — as a fresh user copy.
+        clipboard_guard.note_own_write(text)
+        clipboard_guard.note_own_write(previous or "")
         clipboard.set_text(text)
         send_paste()
 
@@ -158,6 +166,7 @@ def insert_text_fast(text, clipboard=None, send_paste=None,
             try:
                 # Only restore if nobody copied something else since.
                 if clipboard.get_text() == text:
+                    clipboard_guard.note_own_write(previous or "")
                     clipboard.set_text(previous or "")
             except Exception:
                 pass

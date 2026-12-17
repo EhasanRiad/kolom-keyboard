@@ -96,7 +96,10 @@ def run_self_test(base=None, out_path=None, import_module=None):
 
     def _status_bridge():
         # v2.1.7: localhost bridge module bundled + payload shape
+        import clipboard_guard
         import status_bridge
+        clipboard_guard.note_own_write("01823881186")
+        assert clipboard_guard.is_own_write("01823881186")
         store = status_bridge.LatestPhoneStore()
         payload = store.publish("01823881186", "BS12263794751517",
                                 source="image")

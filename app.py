@@ -23,6 +23,7 @@ import webbrowser
 
 from version import (APP_NAME, APP_NAME_BN, APP_VERSION, DEVELOPER_NAME,
                      DEVELOPER_URL, GITHUB_REPO)
+import clipboard_guard
 import polish
 import updater
 import voice
@@ -2941,8 +2942,10 @@ class KolomApp:
             uni.insert("1.0", bijoy_to_unicode(ansi.get("1.0", "end-1c")))
 
         def copy(widget):
+            text = widget.get("1.0", "end-1c")
+            clipboard_guard.note_own_write(text)   # v2.1.8 gate
             win.clipboard_clear()
-            win.clipboard_append(widget.get("1.0", "end-1c"))
+            win.clipboard_append(text)
 
         row = tk.Frame(frame, bg=BG)
         row.pack(fill="x", pady=(18, 0))

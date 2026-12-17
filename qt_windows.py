@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QAbstractButton, QDialog, QFrame, QHBoxLayout,
                                QSlider, QStackedWidget, QVBoxLayout, QWidget,
                                QCheckBox)
 
+import clipboard_guard
 import qt_ui
 import ui_consts as K
 import voice
@@ -801,7 +802,9 @@ class ConverterWindow(BaseWindow):
 
         def copy(box):
             from PySide6.QtWidgets import QApplication
-            QApplication.clipboard().setText(box.toPlainText())
+            text = box.toPlainText()
+            clipboard_guard.note_own_write(text)   # v2.1.8 gate
+            QApplication.clipboard().setText(text)
 
         row = QHBoxLayout()
         row.addWidget(make_button("ইউনিকোড → বিজয় ANSI", to_ansi, True))

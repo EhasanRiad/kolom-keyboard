@@ -17,6 +17,7 @@ import threading
 import time
 import webbrowser
 
+import clipboard_guard
 import custom
 import phone_ocr
 import polish
@@ -849,6 +850,9 @@ class KolomQtApp(QObject):
         if self.settings.get("status_bridge_enabled", True):
             self._bridge.publish(phone, order_id=order_id,
                                  source=source)
+            # v2.1.8: a text/restore of this same phone within
+            # 2 minutes must not republish (image always may).
+            self._text_gate.note_published(phone)
 
     def _clipboard_changed(self):
         # Own auto-copy write: never retrigger OCR (loop guard).
@@ -901,7 +905,8 @@ class KolomQtApp(QObject):
         except Exception:
             return
         ignore = {e.get("text") for e in self.custom_store.entries}
-        if self._phone_auto.is_own_write(text):
+        if self._phone_auto.is_own_write(text) or \
+                clipboard_guard.is_own_write(text):
             ignore.add(text)
         phone = self._text_gate.accept(text, ignore=ignore)
         if phone:
@@ -930,6 +935,7 @@ class KolomQtApp(QObject):
         if not phone or not self.settings.get("phone_ocr_enabled", True):
             return
         self._phone_auto.note_own_write(phone)
+        clipboard_guard.note_own_write(phone)
         self._phone_writing = True
         try:
             self.qapp.clipboard().setText(phone)
@@ -955,6 +961,7 @@ class KolomQtApp(QObject):
         """Popup order-ID row clicked: copy it, card stays."""
         if not order_id:
             return
+        clipboard_guard.note_own_write(order_id)
         self._phone_writing = True
         try:
             self.qapp.clipboard().setText(order_id)

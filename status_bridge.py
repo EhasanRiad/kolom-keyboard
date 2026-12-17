@@ -1,4 +1,4 @@
-"""স্ট্যাটাস স্ক্রিপ্ট সংযোগ (v2.1.7) — localhost phone bridge.
+"""স্ট্যাটাস স্ক্রিপ্ট সংযোগ (v2.1.7; re-trigger fix v2.1.8) — localhost phone bridge.
 
 When Kolom finds a customer phone number (screenshot OCR or
 copied text), it publishes {phone, order_id, ts, id, source}
@@ -24,6 +24,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import clipboard_guard
 import phone_ocr
 
 HOST = "127.0.0.1"
@@ -42,17 +43,41 @@ def phone_from_copied_text(text, max_len=MAX_TEXT_LEN):
     return phone_ocr.extract_phone(text)
 
 
+TEXT_REPUBLISH_SUPPRESS = 120.0   # same phone via text: 2 min
+
+
 class ClipboardTextGate:
     """Decide whether a clipboard TEXT change is a new user copy
     carrying a phone number.
 
-    Ignored: our own writes (auto-copied number, saved-message
-    paste via fast_insert — those texts are passed in as
-    `ignore`), the same text twice in a row, and long text.
-    Copying something else in between re-arms the same text."""
+    Ignored: Kolom's own writes (clipboard_guard registry:
+    auto-copied number, order-ID copy, converter copy, and
+    fast_insert's saved-message paste AND its restore of the
+    previous clipboard), texts passed in as `ignore` (saved
+    messages), the same text twice in a row, long text, and —
+    v2.1.8 — the same phone again within 2 minutes from the
+    text-copy source, however it reappears.  (Inserting a saved
+    message puts that message on the clipboard, then restores
+    the old clipboard holding the number: the intermediate text
+    re-armed the old consecutive-duplicate check, so the restore
+    looked like a fresh copy and re-ran the status search on
+    every Enter.)  Image copies bypass this gate entirely and
+    always publish; note_published() only records the phone so
+    a following text/restore of it stays quiet."""
 
-    def __init__(self):
+    def __init__(self, clock=time.monotonic,
+                 suppress=TEXT_REPUBLISH_SUPPRESS, own_writes=None):
+        self._clock = clock
+        self._suppress = suppress
+        self._own = own_writes or clipboard_guard.OWN_WRITES
         self._last_hash = None
+        self._phone_seen = {}       # phone -> monotonic time
+
+    def note_published(self, phone):
+        """Record a phone published from any source (image/text)
+        so the text path will not republish it within the window."""
+        if phone:
+            self._phone_seen[phone] = self._clock()
 
     def accept(self, text, ignore=()):
         """Phone to act on, or None."""
@@ -64,12 +89,26 @@ class ClipboardTextGate:
         self._last_hash = digest
         if same_as_last:
             return None
-        if text in ignore:
+        if text in ignore or self._own.is_own(text):
             return None
-        return phone_from_copied_text(text)
+        phone = phone_from_copied_text(text)
+        if not phone:
+            return None
+        now = self._clock()
+        last = self._phone_seen.get(phone)
+        if last is not None and now - last < self._suppress:
+            return None
+        self._phone_seen[phone] = now
+        # keep the map small
+        if len(self._phone_seen) > 64:
+            cutoff = now - self._suppress
+            self._phone_seen = {p: t for p, t in
+                                self._phone_seen.items() if t > cutoff}
+        return phone
 
     def note_other(self):
-        """Clipboard holds an image/other: next text is new."""
+        """Clipboard holds an image/other: next text is new.
+        (The 2-minute phone suppression is NOT reset.)"""
         self._last_hash = None
 
 
