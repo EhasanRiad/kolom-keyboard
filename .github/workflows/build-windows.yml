@@ -48,9 +48,70 @@ jobs:
           if ($actual -ne $sha) { Write-Host 'SHA256 MISMATCH'; exit 1 }
           $installDir = Join-Path $PWD 'tess-install'
           if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
-          # NSIS silent install; /D must be last and unquoted.
-          $proc = Start-Process -FilePath $setup -ArgumentList '/S',"/D=$installDir" -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { Write-Host "tesseract setup exit $($proc.ExitCode)"; exit 1 }
+          # Run #35: NSIS silent install exited but tesseract.exe
+          # never appeared in /D dir (Start-Process ArgumentList
+          # quoting / NSIS quirks). Extract the installer with
+          # 7-Zip instead (preinstalled on windows-latest) --
+          # no install, no registry, deterministic layout.
+          # Silent install stays as fallback.
+          function Find-TesseractExe($root) {
+            if (-not (Test-Path $root)) { return $null }
+            $hit = Get-ChildItem $root -Recurse -Filter 'tesseract.exe' -File -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($hit) { return $hit.FullName }
+            return $null
+          }
+          $tessExe = $null
+          $sevenZip = @(
+            (Get-Command 7z -ErrorAction SilentlyContinue).Source,
+            "$env:ProgramFiles\7-Zip\7z.exe",
+            "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if ($sevenZip) {
+            Write-Host "extracting installer with $sevenZip"
+            & $sevenZip x $setup "-o$installDir" -y | Out-Host
+            Write-Host "7z exit code $LASTEXITCODE"
+            $tessExe = Find-TesseractExe $installDir
+          } else {
+            Write-Host '7-Zip not found on runner'
+          }
+          if (-not $tessExe) {
+            Write-Host '7z extraction gave no tesseract.exe; falling back to NSIS silent install'
+            if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
+            # NSIS: /D must be the LAST argument and UNQUOTED, so
+            # pass one raw Arguments string (ArgumentList would
+            # quote it). Workspace path on the runner has no
+            # spaces, which /D requires.
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $setup
+            $psi.Arguments = "/S /D=$installDir"
+            $psi.UseShellExecute = $false
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $proc.WaitForExit()
+            Write-Host "tesseract setup exit $($proc.ExitCode)"
+            # NSIS can return before files finish landing; poll.
+            $deadline = (Get-Date).AddSeconds(60)
+            while (-not $tessExe -and (Get-Date) -lt $deadline) {
+              $tessExe = Find-TesseractExe $installDir
+              if (-not $tessExe) { Start-Sleep -Seconds 2 }
+            }
+          }
+          if (-not $tessExe) {
+            Write-Host 'tesseract.exe NOT FOUND after 7z extract + silent install. Directory listing:'
+            foreach ($root in @($installDir, "$env:ProgramFiles\Tesseract-OCR", "${env:ProgramFiles(x86)}\Tesseract-OCR")) {
+              Write-Host "--- $root ---"
+              if (Test-Path $root) {
+                Get-ChildItem $root -Recurse -File -ErrorAction SilentlyContinue |
+                  Select-Object -First 100 |
+                  ForEach-Object { Write-Host ("  {0} {1:N1} KB" -f $_.FullName, ($_.Length/1KB)) }
+              } else {
+                Write-Host '  (does not exist)'
+              }
+            }
+            exit 1
+          }
+          $installDir = Split-Path $tessExe -Parent
+          Write-Host "tesseract.exe: $tessExe"
           $bundle = Join-Path $PWD 'tesseract-bundle'
           if (Test-Path $bundle) { Remove-Item $bundle -Recurse -Force }
           New-Item -ItemType Directory -Force (Join-Path $bundle 'tessdata') | Out-Null
@@ -73,6 +134,8 @@ jobs:
               Write-Host "bundle missing $need"; exit 1
             }
           }
+          & (Join-Path $bundle 'tesseract.exe') --version
+          if ($LASTEXITCODE -ne 0) { Write-Host "bundled tesseract --version exit $LASTEXITCODE"; exit 1 }
           $size = (Get-ChildItem $bundle -Recurse -File | Measure-Object Length -Sum).Sum
           Write-Host ("tesseract bundle: {0:N1} MB, {1} files" -f ($size/1MB), (Get-ChildItem $bundle -Recurse -File).Count)
           Get-ChildItem $bundle -Recurse -File | ForEach-Object { Write-Host ("  {0} {1:N1} MB" -f $_.FullName.Substring($bundle.Length+1), ($_.Length/1MB)) }
