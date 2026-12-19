@@ -244,6 +244,8 @@ def fetch_catalog(get_json=None, per_page=100):
 
 
 def product_price(p):
+    if p.get("price") is not None:      # slim script-supplied catalog
+        return p.get("price")
     variants = p.get("variants") or {}
     if isinstance(variants, dict):
         return variants.get("sale_price")
@@ -415,6 +417,8 @@ class ClipSearchService:
                 "progress": self.progress, "error": self.error,
                 "model_ready": self.model.ready(),
                 "model_download_percent": self.model.download_percent,
+                "needs_catalog": bool(self.needs_refresh()
+                                      and not self._building.locked()),
                 "index": stats}
 
     def needs_refresh(self):
@@ -423,19 +427,49 @@ class ClipSearchService:
                 time.time() - (stats["built_at"] or 0) > REFRESH_AFTER)
 
     def ensure_background_build(self):
+        # Catalog comes from the browser script (api.believers.com.bd
+        # 403s Python/Cloudflare); never fetch it from here.
         if not self._loaded:
             self._loaded = True
             self.index.load()
         if self.needs_refresh() and not self._building.locked():
-            threading.Thread(target=self._build_guarded, daemon=True,
-                             name="kolom-clip-index").start()
+            self.state = "waiting-catalog"
+            self.progress = ("স্ক্রিপ্ট থেকে ক্যাটালগের তালিকার "
+                             "অপেক্ষা…")
+
+    def accept_catalog(self, products):
+        """Script-supplied full catalog -> background featured+hover
+        index build. Returns accepted product count."""
+        clean, seen = [], set()
+        for p in products or []:
+            if not isinstance(p, dict):
+                continue
+            slug = str(p.get("slug") or "").strip()
+            if not slug or slug in seen:
+                continue
+            seen.add(slug)
+            clean.append({"slug": slug,
+                          "name": str(p.get("name") or ""),
+                          "price": p.get("price"),
+                          "featured_image": p.get("featured_image"),
+                          "hover_image": p.get("hover_image")})
+        if not clean:
+            return 0
+        if not self._loaded:
+            self._loaded = True
+            self.index.load()
+        if not self._building.locked():
+            threading.Thread(
+                target=self._build_guarded, args=(clean,),
+                daemon=True, name="kolom-clip-index").start()
+        return len(clean)
 
     # -- build -------------------------------------------------------
-    def _build_guarded(self):
+    def _build_guarded(self, products=None):
         if not self._building.acquire(blocking=False):
             return
         try:
-            self.build()
+            self.build(products)
         except Exception as exc:            # never kill the app
             self.state = "error"
             self.error = str(exc)
@@ -478,21 +512,21 @@ class ClipSearchService:
         flush()
         return done
 
-    def build(self):
-        """Full refresh: model -> catalog -> featured/hover -> gallery.
-
-        Featured/hover phase makes the index usable; gallery images
-        are added afterwards in the same background run (incremental:
-        slugs already done are skipped, so later refreshes are fast).
-        """
+    def build(self, products=None):
+        """Refresh from script-supplied catalog: model ->
+        featured+hover of every product. Gallery detail API also
+        403s from Python, so no gallery phase."""
+        if not products:
+            self.state = "waiting-catalog"
+            self.progress = ("স্ক্রিপ্ট থেকে ক্যাটালগের তালিকার "
+                             "অপেক্ষা…")
+            return
         self.error = ""
         if not self.model.ready():
             self.state = "downloading-model"
             self.progress = "CLIP মডেল নামছে (প্রথমবার, ~৯০MB)…"
         self.model.ensure()
         self.state = "building"
-        self.progress = "পুরো ক্যাটালগের তালিকা আনা হচ্ছে…"
-        products = self._fetch_catalog()
         jobs = catalog_image_jobs(products)
         self.progress = (f"{len(products)}টা প্রোডাক্টের ছবি "
                          "ইনডেক্স হচ্ছে…")
@@ -509,7 +543,6 @@ class ClipSearchService:
         self.progress = (f"ইনডেক্স তৈরি: {stats['products']}টা "
                          f"প্রোডাক্ট, {stats['images']}টা ছবি")
         self._log(f"clip index ready: {stats}")
-        self._build_gallery(products)
 
     def _build_gallery(self, products):
         """Background phase 2: gallery images for every product."""

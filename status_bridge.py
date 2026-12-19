@@ -33,6 +33,7 @@ HOST = "127.0.0.1"
 PORT = 17321
 MAX_TEXT_LEN = 500     # longer copies are documents, not a number
 MAX_CLIP_BODY = 12 * 1024 * 1024   # base64 image cap for /clip-search
+MAX_CATALOG_BODY = 8 * 1024 * 1024  # slim catalog cap for /clip-catalog
 
 
 def phone_from_copied_text(text, max_len=MAX_TEXT_LEN):
@@ -190,7 +191,7 @@ def make_handler(store, clip_service=None):
 
         def do_POST(self):
             path = self.path.split("?", 1)[0]
-            if path != "/clip-search":
+            if path not in ("/clip-search", "/clip-catalog"):
                 self._send_json(405, {"error": "method not allowed"})
                 return
             if clip_service is None:
@@ -201,13 +202,23 @@ def make_handler(store, clip_service=None):
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = 0
-            if length <= 0 or length > MAX_CLIP_BODY:
+            cap = (MAX_CATALOG_BODY if path == "/clip-catalog"
+                   else MAX_CLIP_BODY)
+            if length <= 0 or length > cap:
                 self._send_json(413, {"ok": False,
-                                      "reason": "ছবিটা অনেক বড়"})
+                                      "reason": "তথ্য অনেক বড়"})
                 return
             try:
                 payload = json.loads(self.rfile.read(length)
                                      .decode("utf-8"))
+                if path == "/clip-catalog":
+                    products = payload.get("products")
+                    if not isinstance(products, list):
+                        raise ValueError("products must be a list")
+                    count = clip_service.accept_catalog(products)
+                    self._send_json(200, {"ok": True,
+                                          "count": count})
+                    return
                 encoded = str(payload.get("image_base64") or "")
                 if "," in encoded[:64]:       # data: URL prefix
                     encoded = encoded.split(",", 1)[1]
