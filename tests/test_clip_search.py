@@ -88,6 +88,10 @@ class IndexTests(unittest.TestCase):
 
 
 class FakeService:
+    def accept_catalog(self, products):
+        self.catalog = products
+        return len(products)
+
     def status(self):
         return {"ok": True, "state": "ready",
                 "index": {"products": 1191, "images": 3000,
@@ -129,6 +133,26 @@ class BridgeClipTests(unittest.TestCase):
         self.assertTrue(body["ok"])
         self.assertEqual(body["results"][0]["score"], 0.9867)
 
+    def test_clip_catalog_accepted(self):
+        payload = json.dumps({"products": [
+            {"slug": "a", "name": "A", "price": 100,
+             "featured_image": "u1", "hover_image": "u2"}]}).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/clip-catalog",
+            data=payload, headers={"Content-Type": "application/json"},
+            method="POST")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            body = json.loads(r.read())
+        self.assertEqual(body, {"ok": True, "count": 1})
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/clip-catalog",
+            data=b'{"products": "nope"}', method="POST")
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            self.fail("expected 400")
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 400)
+
     def test_bad_payload_and_other_post_rejected(self):
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/clip-search",
@@ -160,6 +184,56 @@ class ServiceNotReadyTests(unittest.TestCase):
             out = service.search(png_bytes())
             self.assertFalse(out["ok"])
             self.assertIn("reason", out)
+
+
+class AcceptCatalogTests(unittest.TestCase):
+    def test_builds_index_from_supplied_catalog_no_fetch(self):
+        import time as _time
+        import numpy as np
+
+        class FakeModel:
+            download_percent = 100
+
+            def ready(self):
+                return True
+
+            def ensure(self):
+                return None
+
+            def embed_bytes_list(self, blobs):
+                return clip_search.normalize_rows(np.ones(
+                    (len(blobs), 4), dtype=np.float32))
+
+        def boom():
+            raise AssertionError("python catalog fetch must not run")
+
+        with tempfile.TemporaryDirectory() as base:
+            service = clip_search.ClipSearchService(
+                base=base, model=FakeModel(),
+                fetch_catalog_fn=boom,
+                download_image_fn=lambda url: png_bytes(),
+                gallery_fn=lambda slug: (_ for _ in ()).throw(
+                    AssertionError("gallery fetch must not run")))
+            service._loaded = True
+            self.assertTrue(service.status()["needs_catalog"])
+            count = service.accept_catalog([
+                {"slug": "a", "name": "A", "price": 100,
+                 "featured_image": "u1", "hover_image": "u2"},
+                {"slug": "a", "name": "dup"},
+                {"name": "no slug"}, "junk"])
+            self.assertEqual(count, 1)
+            for _ in range(100):
+                if service.state == "ready":
+                    break
+                _time.sleep(0.05)
+            self.assertEqual(service.state, "ready")
+            stats = service.index.stats()
+            self.assertEqual((stats["products"], stats["images"]),
+                             (1, 2))
+            self.assertFalse(service.status()["needs_catalog"])
+            out = service.search(png_bytes())
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["results"][0]["price"], 100)
 
 
 if __name__ == "__main__":
