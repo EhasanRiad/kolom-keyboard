@@ -2,7 +2,7 @@
 
 APP_NAME = "Kolom Keyboard"
 APP_NAME_BN = "কলম Keyboard"
-APP_VERSION = "2.1.8"
+APP_VERSION = "2.2.0"
 DEVELOPER_NAME = "ইহসান রিয়াদ"
 DEVELOPER_NAME_EN = "Ehasan Riad"
 DEVELOPER_URL = "https://facebook.com/EhasanRiad"

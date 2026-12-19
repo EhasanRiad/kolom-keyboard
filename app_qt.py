@@ -18,6 +18,10 @@ import time
 import webbrowser
 
 import clipboard_guard
+<<<<<<< HEAD
+=======
+import clip_search
+>>>>>>> 1726847 (picture)
 import custom
 import phone_ocr
 import polish
@@ -116,8 +120,16 @@ class KolomQtApp(QObject):
         self._phone_writing = False   # own auto-copy write guard
         # v2.1.7 status script bridge (localhost) + copied-text gate
         self._text_gate = status_bridge.ClipboardTextGate()
+<<<<<<< HEAD
         self._bridge = status_bridge.StatusBridgeServer(
             log=self._bridge_log)
+=======
+        # v2.2.0 CLIP ছবি সার্চ: মডেল/ইনডেক্স ব্যাকগ্রাউন্ডে তৈরি হয়,
+        # স্ক্রিপ্ট bridge দিয়ে ছবি পাঠালে উত্তর যায়।
+        self._clip = clip_search.ClipSearchService(log=self._bridge_log)
+        self._bridge = status_bridge.StatusBridgeServer(
+            log=self._bridge_log, clip_service=self._clip)
+>>>>>>> 1726847 (picture)
         self.popup = None
         self._popup_state = None
         self._popup_anchor = None
@@ -216,6 +228,11 @@ class KolomQtApp(QObject):
             pass
         if self.settings.get("status_bridge_enabled", True):
             self._bridge.start()
+<<<<<<< HEAD
+=======
+            # CLIP ইনডেক্স পেছনে তৈরি/রিফ্রেশ (কীবোর্ড আটকায় না)
+            threading.Timer(15, self._clip.ensure_background_build).start()
+>>>>>>> 1726847 (picture)
         QTimer.singleShot(20000, self._auto_update_tick)
         self._upd_timer.start()
         if self.settings.get("topbar", True):

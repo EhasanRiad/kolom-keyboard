@@ -8,3 +8,6 @@ numpy>=1.26
 # CA bundle for updater/model downloads in the frozen exe
 certifi>=2024.2.2
 PySide6-Essentials>=6.6   # v2.0 Qt UI (smooth, shadows, Bengali shaping)
+# CLIP image search (v2.2.0): full-catalog product image matching.
+# Model (~90MB) downloads on first use, not bundled in installer.
+onnxruntime>=1.17
