@@ -5,14 +5,9 @@ copied text), it publishes {phone, order_id, ts, id, source}
 on http://127.0.0.1:17321/latest-phone so the user's
 Tampermonkey script on the Believers admin page can poll it,
 search the order in the background, and show the status card
-<<<<<<< HEAD
-inside iDesk.  Loopback only, GET only, two endpoints
-(/latest-phone, /health), no data leaves the PC.  A port
-=======
 inside iDesk.  Loopback only, no data leaves the PC.  GET /latest-phone and
 /health; v2.2.0 adds POST /clip-search + GET /clip-status for
 CLIP image search (clip_search.py), still loopback only.  A port
->>>>>>> 1726847 (picture)
 conflict (another Kolom copy already serving) is logged and
 the app carries on without the bridge.
 
@@ -21,10 +16,7 @@ and unit-tested; the HTTP server is stdlib http.server in a
 daemon thread.
 """
 
-<<<<<<< HEAD
-=======
 import base64
->>>>>>> 1726847 (picture)
 import hashlib
 import json
 import socket
@@ -40,10 +32,7 @@ import phone_ocr
 HOST = "127.0.0.1"
 PORT = 17321
 MAX_TEXT_LEN = 500     # longer copies are documents, not a number
-<<<<<<< HEAD
-=======
 MAX_CLIP_BODY = 12 * 1024 * 1024   # base64 image cap for /clip-search
->>>>>>> 1726847 (picture)
 
 
 def phone_from_copied_text(text, max_len=MAX_TEXT_LEN):
@@ -154,11 +143,7 @@ class LatestPhoneStore:
             return dict(self._payload) if self._payload else None
 
 
-<<<<<<< HEAD
-def make_handler(store):
-=======
 def make_handler(store, clip_service=None):
->>>>>>> 1726847 (picture)
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -175,13 +160,10 @@ def make_handler(store, clip_service=None):
             # fetch from the admin page would; loopback-only
             # server, read-only payload, so * is safe here.
             self.send_header("Access-Control-Allow-Origin", "*")
-<<<<<<< HEAD
-=======
             self.send_header("Access-Control-Allow-Methods",
                              "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers",
                              "Content-Type")
->>>>>>> 1726847 (picture)
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
@@ -194,14 +176,6 @@ def make_handler(store, clip_service=None):
                                  "ts": 0, "id": None, "source": None})
             elif path == "/health":
                 self._send_json(200, {"ok": True, "app": "kolom"})
-<<<<<<< HEAD
-            else:
-                self._send_json(404, {"error": "not found"})
-
-        # Read-only bridge: nothing may write to it.
-        def do_POST(self):
-            self._send_json(405, {"error": "method not allowed"})
-=======
             elif path == "/clip-status":
                 if clip_service is None:
                     self._send_json(200, {"ok": False,
@@ -245,7 +219,6 @@ def make_handler(store, clip_service=None):
                                       "reason": "ছবির তথ্য ঠিক নেই"})
                 return
             self._send_json(200, clip_service.search(image))
->>>>>>> 1726847 (picture)
 
         do_PUT = do_POST
         do_DELETE = do_POST
@@ -287,15 +260,10 @@ class StatusBridgeServer:
     returns False (app keeps working, script just gets nothing
     until the other copy exits)."""
 
-<<<<<<< HEAD
-    def __init__(self, store=None, host=HOST, port=PORT, log=None):
-        self.store = store or LatestPhoneStore()
-=======
     def __init__(self, store=None, host=HOST, port=PORT, log=None,
                  clip_service=None):
         self.store = store or LatestPhoneStore()
         self.clip_service = clip_service
->>>>>>> 1726847 (picture)
         self.host = host
         self.port = port
         self._log = log or (lambda msg: None)
@@ -315,11 +283,7 @@ class StatusBridgeServer:
             return True
         try:
             server = _BridgeHTTPServer(
-<<<<<<< HEAD
-                (self.host, self.port), make_handler(self.store))
-=======
                 (self.host, self.port), make_handler(self.store, self.clip_service))
->>>>>>> 1726847 (picture)
         except OSError as exc:
             self._log(f"status bridge port {self.port} unavailable: "
                       f"{exc} (another Kolom copy may be serving)")
